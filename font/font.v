@@ -1640,6 +1640,9 @@ pub fn (mut self RunOptions) apply_break_config(cursor bool) {
 
 // RunIterator iterates over text runs for shaping.
 pub struct RunIterator {
+mut:
+	// Runs in the same row reuse the byte buffer for their shaping cache key.
+	hasher SourceHash
 pub mut:
 	shaper_ptr  voidptr = unsafe { nil }
 	opts        RunOptions
@@ -1712,7 +1715,8 @@ fn default_run_finalize(shaper_ptr voidptr) {
 	shaper.hb_buf.guess_segment_properties()
 }
 
-fn (it &RunIterator) prepare() {
+fn (mut it RunIterator) prepare() {
+	it.hasher.data.clear()
 	if it.prepare_fn != unsafe { nil } {
 		it.prepare_fn(it.shaper_ptr)
 	} else {
@@ -1720,9 +1724,9 @@ fn (it &RunIterator) prepare() {
 	}
 }
 
-fn (it &RunIterator) add_codepoint(mut hasher SourceHash, cp u32, cluster u32) ! {
-	hasher.put_u32(cp)
-	hasher.put_u32(cluster)
+fn (mut it RunIterator) add_codepoint(cp u32, cluster u32) ! {
+	it.hasher.put_u32(cp)
+	it.hasher.put_u32(cluster)
 	if it.add_fn != unsafe { nil } {
 		it.add_fn(it.shaper_ptr, cp, cluster)!
 	} else {
@@ -1748,19 +1752,18 @@ fn (mut it RunIterator) next_bytes() !TextRunValue {
 	}
 	it.prepare()
 	start := it.i
-	mut hasher := SourceHash{}
 	for it.i < max {
 		cp := if it.opts.cells[it.i] == 0 { u32(` `) } else { u32(it.opts.cells[it.i]) }
-		it.add_codepoint(mut hasher, cp, u32(it.i - start))!
+		it.add_codepoint(cp, u32(it.i - start))!
 		it.i++
 	}
 	it.finalize()
-	hasher.put_u64(u64(it.i - start))
-	hasher.put_u16(0)
+	it.hasher.put_u64(u64(it.i - start))
+	it.hasher.put_u16(0)
 	return TextRunValue{
 		has_value: true
 		value:     TextRun{
-			hash:       hasher.final()
+			hash:       it.hasher.final()
 			font_index: Index{}
 			offset:     u16(start)
 			cells:      u16(it.i - start)
@@ -1787,10 +1790,9 @@ fn (mut it RunIterator) next_render_cells() !TextRunValue {
 	font_style := style_to_font_style(base_style)
 	mut current_font := Index{}
 	mut has_font := false
-	mut hasher := SourceHash{}
 	mut j := start
 	for j < max {
-		cell := cells[j]
+		cell := &cells[j]
 		if bounds := it.opts.selection {
 			if j > start && ((bounds[0] > 0 && j == int(bounds[0]))
 				|| (bounds[1] > 0 && j == int(bounds[1]) + 1)) {
@@ -1802,7 +1804,7 @@ fn (mut it RunIterator) next_render_cells() !TextRunValue {
 			continue
 		}
 		if j > start {
-			prev := cells[j - 1]
+			prev := &cells[j - 1]
 			if prev.raw.content_tag == .codepoint && cell.raw.content_tag == .codepoint {
 				prev_cp := prev.raw.codepoint()
 				cp := cell.raw.codepoint()
@@ -1814,9 +1816,7 @@ fn (mut it RunIterator) next_render_cells() !TextRunValue {
 			// Witty carries the concrete style inline. Its nonzero style_id is
 			// only a presence discriminator, so compare the values directly;
 			// Ghostty gets the same result by comparing page-local style IDs.
-			comparable_base := comparable_style(base_style)
-			comparable_current := comparable_style(cell_style(cell))
-			if !comparable_base.eql(&comparable_current) {
+			if !same_run_style(base_style, cell_style(cell)) {
 				break
 			}
 		}
@@ -1837,7 +1837,7 @@ fn (mut it RunIterator) next_render_cells() !TextRunValue {
 			}
 		}
 		mut resolved_cp := cell.raw.codepoint()
-		mut index_value := index_for_render_cell(it.opts.grid, &cell, font_style, presentation)!
+		mut index_value := index_for_render_cell(it.opts.grid, cell, font_style, presentation)!
 		if !index_value.has_value {
 			mut grid := unsafe { it.opts.grid }
 			index_value = grid.get_index(0xfffd, font_style, presentation)!
@@ -1862,11 +1862,11 @@ fn (mut it RunIterator) next_render_cells() !TextRunValue {
 		if resolved_cp == 0 || resolved_cp == 0x10eeee {
 			resolved_cp = u32(` `)
 		}
-		it.add_codepoint(mut hasher, resolved_cp, cluster)!
+		it.add_codepoint(resolved_cp, cluster)!
 		if resolved_cp == cell.raw.codepoint() && cell.raw.content_tag == .codepoint_grapheme {
 			for cp in cell.grapheme {
 				if cp != 0xfe0e && cp != 0xfe0f {
-					it.add_codepoint(mut hasher, cp, cluster)!
+					it.add_codepoint(cp, cluster)!
 				}
 			}
 		}
@@ -1876,8 +1876,8 @@ fn (mut it RunIterator) next_render_cells() !TextRunValue {
 		return TextRunValue{}
 	}
 	it.finalize()
-	hasher.put_u64(u64(j - start))
-	hasher.put_u16(current_font.int())
+	it.hasher.put_u64(u64(j - start))
+	it.hasher.put_u16(current_font.int())
 	it.i = j
 	mut web_canvas_face := &WebCanvasFace(unsafe { nil })
 	if it.opts.grid.backend() == .web_canvas && current_font.special() == none {
@@ -1893,7 +1893,7 @@ fn (mut it RunIterator) next_render_cells() !TextRunValue {
 	return TextRunValue{
 		has_value: true
 		value:     TextRun{
-			hash:       hasher.final()
+			hash:       it.hasher.final()
 			font_index: current_font
 			offset:     u16(start)
 			cells:      u16(j - start)
@@ -1903,7 +1903,7 @@ fn (mut it RunIterator) next_render_cells() !TextRunValue {
 	}
 }
 
-fn cell_style(cell terminal.RenderCell) terminal.CellStyle {
+fn cell_style(cell &terminal.RenderCell) terminal.CellStyle {
 	return if cell.raw.has_styling() { cell.style } else { terminal.CellStyle{} }
 }
 
@@ -1917,10 +1917,11 @@ fn style_to_font_style(style terminal.CellStyle) Style {
 	}
 }
 
-fn comparable_style(style terminal.CellStyle) terminal.CellStyle {
-	mut result := style
-	result.bg_color = terminal.StyleColorNone{}
-	return result
+// Background changes do not break shaping runs. Compare just the relevant
+// fields instead of constructing two temporary styles for every cell.
+fn same_run_style(a terminal.CellStyle, b terminal.CellStyle) bool {
+	return a.flags.int() == b.flags.int() && a.fg_color.eql(b.fg_color)
+		&& a.underline_color.eql(b.underline_color)
 }
 
 fn index_for_render_cell(grid_ptr &SharedGrid, cell &terminal.RenderCell, style Style, presentation ?Presentation) !CodepointValue {
