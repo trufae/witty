@@ -744,7 +744,8 @@ fn (mut self Stream[H]) next_slice_capped(input []u8, mut cp_buf []u32) ! {
 		}
 
 		res := simd.utf8_decode_until_control_seq(input[offset..], mut cp_buf)
-		decoded := cp_buf[..res.decoded]
+		// Print runs are consumed synchronously before the next decode reuses cp_buf.
+		decoded := unsafe { cp_buf[..res.decoded] }
 		if has_print_run && decoded.len >= 4 {
 			mut idx := 0
 			for idx < decoded.len {

@@ -198,7 +198,7 @@ pub fn (self &CellStyle) bg(cell &CellData, palette [256]RGB) ?RGB {
 
 // Returns the fg color for a cell with this style given the palette
 // and various configuration options.
-pub fn (self &CellStyle) fg(opts FgOpts) RGB {
+pub fn (self &CellStyle) fg(opts &FgOpts) RGB {
 	// Note we don't pull the bold check to the top-level here because
 	// we don't want to duplicate the conditional multiple times since
 	// certain colors require more checks (e.g. `bold_is_bright`).

@@ -90,3 +90,9 @@ fn test_print_ascii_run_parity_wrap_sgr_margins_wide_grapheme_hyperlink_charset(
 	run_stream_slice_vs_byte(4, 16,
 		'\x1b(0lqqqqqqqqk\x1b(Babcdef'.bytes())!
 }
+
+fn test_print_ascii_run_parity_graph_redraw() ! {
+	frame := '\x1b[0m\x1b[2J\x1b[H\x1b[38;2;32;180;220m┌── main ──┐\x1b[0m\r\n' +
+		'│ \x1b[1;32mcmp\x1b[0m eax\x1b[32m, \x1b[33m1\x1b[0m │\r\n\x1b[48;5;42mbranch\x1b[K\x1b[0m'
+	run_stream_slice_vs_byte(5, 24, frame.repeat(4).bytes())!
+}

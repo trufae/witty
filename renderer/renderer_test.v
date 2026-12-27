@@ -424,8 +424,13 @@ fn test_cell_contents_clear_row() ! {
 		color:    [u8(255), 255, 255, 255]!
 	})!
 
-	// Clear row 0 only
+	// Clear row 0 only, including the last background cell at the boundary.
+	opaque := CellBg([u8(100), 150, 200, 255]!)
+	cells.bg_cells[9] = opaque
+	cells.bg_cells[10] = opaque
 	cells.clear(0)
+	assert cells.bg_cells[9] == CellBg([u8(0), 0, 0, 0]!)
+	assert cells.bg_cells[10] == opaque
 	assert cells.fg_rows.lists[1].len == 0
 	assert cells.fg_rows.lists[2].len == 1
 }

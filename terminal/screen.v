@@ -3282,6 +3282,11 @@ pub fn (mut self Screen) clear_cells(mut page Page, mut row RowData, mut cells [
 	}
 
 	blank := self.blank_cell()
+	if blank.is_zero() {
+		// A default blank is all zero bits in the packed cell array.
+		unsafe { cells.reset() }
+		return
+	}
 	for i in 0 .. cells.len {
 		cells[i] = blank
 	}

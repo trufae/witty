@@ -2458,6 +2458,12 @@ fn (mut self Renderer) rebuild_row(y u16, row &terminal.RenderRow, preedit_range
 		}
 	}
 
+	// Share the 256-color palette across the row.
+	fg_opts := terminal.FgOpts{
+		default_color: state.colors.foreground
+		palette:       state.colors.palette
+		bold_color:    self.config.bold_color
+	}
 	for x in 0 .. cells_len {
 		cell := &row.cells[x].raw
 
@@ -2519,11 +2525,7 @@ fn (mut self Renderer) rebuild_row(y u16, row &terminal.RenderRow, preedit_range
 		// style (SGR), before applying any additional configuration,
 		// inversions, selections, etc.
 		bg_style_opt := cell_style.bg(cell, state.colors.palette)
-		fg_style := cell_style.fg(terminal.FgOpts{
-			default_color: state.colors.foreground
-			palette:       state.colors.palette
-			bold_color:    self.config.bold_color
-		})
+		fg_style := cell_style.fg(&fg_opts)
 
 		// The final background color for the cell.
 		bg := self.compute_cell_bg(selected, cell_style, cell, bg_style_opt, fg_style)
@@ -2795,13 +2797,11 @@ fn (mut self Renderer) add_strikethrough(x u16, y u16, color terminal.RGB, alpha
 fn (mut self Renderer) add_glyph(x u16, y u16, color terminal.RGB, alpha u8, glyph_index u32, font_index font.Index, x_offset i32, y_offset i32, cells []terminal.RenderCell, cols int) ! {
 	cell := &cells[x].raw
 	cp := cell.codepoint()
-	constraint := font.get_constraint(cp) or {
-		if is_symbol(cp) {
-			font.Constraint{
-				size: .fit
-			}
-		} else {
-			font.Constraint{}
+	// ASCII never needs Nerd Font or Unicode symbol constraints.
+	mut constraint := font.Constraint{}
+	if cp >= 0x80 {
+		constraint = font.get_constraint(cp) or {
+			if is_symbol(cp) { font.Constraint{ size: .fit } } else { font.Constraint{} }
 		}
 	}
 	render := self.font_grid.render_glyph(font_index, glyph_index, font.RenderOptions{

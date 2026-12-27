@@ -107,6 +107,7 @@ fn test_sgr_unsupported_with_colon() {
 		return
 	}
 	assert v1.tag() == .unknown
+	p.params[0] = 9
 	assert (v1 as SgrUnknown).full == [u16(0), 4, 1]
 	assert (v1 as SgrUnknown).partial == [u16(0), 4]
 	v2 := p.next() or {
@@ -125,8 +126,9 @@ fn test_sgr_unknown_preserves_full_and_partial_params() {
 		return
 	}
 	assert attr.tag() == .unknown
-	assert (attr as SgrUnknown).full == params
-	assert (attr as SgrUnknown).partial == params
+	p.params[0] = 9
+	assert (attr as SgrUnknown).full == [u16(38), 7, 1]
+	assert (attr as SgrUnknown).partial == [u16(38), 7, 1]
 }
 
 fn test_sgr_unsupported_with_multiple_colon() {

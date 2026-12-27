@@ -366,6 +366,7 @@ pub fn (mut self SgrParser) next() ?SgrAttribute {
 		return none
 	}
 
+	// Only unknown attributes retain parameters beyond this call.
 	slice := unsafe { self.params[int(self.idx)..] }
 	colon := self.params_sep.is_set(self.idx)
 	self.idx += 1
@@ -394,7 +395,7 @@ pub fn (mut self SgrParser) next() ?SgrAttribute {
 					uint(slice.len)
 				}
 				return SgrUnknown{
-					full:    self.params
+					full:    self.params.clone()
 					partial: slice[..int(partial_len)].clone()
 				}
 			}
@@ -594,7 +595,7 @@ pub fn (mut self SgrParser) next() ?SgrAttribute {
 	}
 
 	return SgrUnknown{
-		full:    self.params
+		full:    self.params.clone()
 		partial: slice.clone()
 	}
 }
