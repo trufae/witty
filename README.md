@@ -10,13 +10,13 @@ Website and documentation: [https://witty-terminal.github.io/](https://witty-ter
 
 Witty uses V UI for its Linux desktop interface. Install `make` and the Linux dependencies from CI, and build V from an upstream source checkout. [V compiler setup](.github/scripts/install-v.sh) · [Linux dependencies](.github/workflows/ci.yml)
 
-From the Witty repository root, patch and rebuild V before building Witty. This fixes generated C errors such as `unknown type name '_fn_ptr_...'`.
+Use the latest upstream V. CI builds the current default branch and lets V fetch its bootstrap compiler. From the Witty repository root, run
 
 ```sh
-make patch-v && make
+make
 ```
 
-Set `V=/path/to/v/v` on both commands to use a V source checkout outside your `PATH`. Run `make patch-v` again after updating or resetting that checkout.
+Set `V=/path/to/v/v` to select a V checkout outside your `PATH`.
 
 The build fetches a pinned upstream V UI revision and builds its native libraries before compiling Witty. It includes the bundled glslang shader compiler. The `libslang-devel` package provides the separate S-Lang library.
 
@@ -30,7 +30,7 @@ Run the installed application with `./v-out/bin/witty`.
 
 ## Building on macOS and Windows
 
-The desktop app uses V UI on macOS, Windows, and Linux. Run `make` with the V compiler CI builds (the commit pinned in `.github/scripts/install-v.sh`, patched by `make patch-v`) and the build dependencies from the corresponding job. On Windows, use Git Bash with the MinGW toolchain and Clang on `PATH`. Use `make` instead of `v -prod -cc clang .` so the build driver selects the C backend and links the native dependencies.
+The desktop app uses V UI on macOS, Windows, and Linux. Run `make` with the latest upstream V compiler and the build dependencies from the corresponding job. On Windows, use Git Bash with the MinGW toolchain and Clang on `PATH`. Use `make` instead of `v -prod -cc clang .` so the build driver selects the C backend and links the native dependencies.
 
 To run the Windows download, extract the entire ZIP and open `witty\bin\witty.exe`. The terminal requires an OpenGL 4.3 driver.
 
@@ -40,7 +40,7 @@ The macOS bundle installs to `v-out/Witty.app`. The Windows desktop executable i
 
 The build driver selects V's FastC backend for supported targets. Native macOS debug builds and Linux debug and release builds of the desktop app use it: debug builds compile with TinyCC (Clang on arm64 Linux) and release builds with Clang. Tests, generators, checks and other targets use the C backend, and `WITTY_BACKEND=c` selects it for the app too.
 
-FastC needs fixes newer than the pinned V, while V UI needs the pinned V's `gg`. CI builds a FastC compiler from the commit pinned as `fastc_ref` in `.github/scripts/install-v.sh`, with the pinned V's `gg`, `sokol` and `fontstash`, and passes it as `FASTC`. Point `FASTC` at such a compiler locally:
+CI builds FastC from the same checkout as V. The build driver falls back to the C backend if FastC lacks support for `@[noalloc]`. To build a compiler with all backends enabled, run `./v -all-backends -o vfast cmd/v` in your V checkout. Then pass its path to Witty.
 
 ```sh
 make FASTC=/path/to/vfast
