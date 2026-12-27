@@ -278,3 +278,80 @@ fn test_descriptor_clone() {
 	assert c.variations.len == 1
 	assert c.variations[0].value == 700.0
 }
+
+fn test_fontconfig_lazy_init_and_fast_path_equivalence() {
+	if Backend.selected_() != .fontconfig_freetype {
+		return
+	}
+	mut fc := FontconfigDiscovery.init()
+	defer { fc.deinit() }
+
+	// Initialization must not eagerly load the full system font catalog.
+	assert fc.state != unsafe { nil }
+	assert !fc.state.fonts_loaded
+
+	desc := Descriptor{
+		family: 'monospace'
+		size:   12
+	}
+
+	// First-match fast path (populates persistent + in-memory cache if uncached).
+	first_val := fc.discover_first(desc)!
+	assert first_val.has_value, 'discover_first returned no monospace font'
+	mut first_face := first_val.face
+	defer { first_face.deinit() }
+	mut first_path := first_face.path
+	if !isnil(first_face.fontconfig_pattern) {
+		first_path = (first_face.fontconfig_pattern.get(.file, 0)! as fontconfig.ValueString).value
+	}
+	assert first_path.len > 0
+
+	// Second call hits the fast-path cache without requiring FcFontSort.
+	cached_val := fc.discover_first(desc)!
+	assert cached_val.has_value
+	mut cached_face := cached_val.face
+	defer { cached_face.deinit() }
+	mut cached_path := cached_face.path
+	if !isnil(cached_face.fontconfig_pattern) {
+		cached_path = (cached_face.fontconfig_pattern.get(.file, 0)! as fontconfig.ValueString).value
+	}
+	assert cached_path == first_path
+
+	// Full-catalog FcFontSort must agree on the primary resolved file path.
+	mut full_it := fc.discover(desc)!
+	defer { full_it.deinit() }
+	full_val := full_it.next()!
+	assert full_val.has_value
+	mut full_face := full_val.face
+	defer { full_face.deinit() }
+	full_path := (full_face.fontconfig_pattern.get(.file, 0)! as fontconfig.ValueString).value
+	assert fc.state.fonts_loaded
+	$if !windows {
+		assert first_path == full_path
+	} $else {
+		assert full_path.len > 0 && os.is_file(full_path)
+		assert os.dir(first_path).to_lower() == os.dir(full_path).to_lower()
+	}
+
+	// Fallback cache lookup / persistence for codepoint discovery.
+	fb_desc := Descriptor{
+		codepoint: 0x0041
+		size:      12
+	}
+	mut fb_it := fc.discover(fb_desc)!
+	defer { fb_it.deinit() }
+	fb_val := fb_it.next()!
+	assert fb_val.has_value
+	mut fb_face := fb_val.face
+	defer { fb_face.deinit() }
+	fc.record_fallback_cache(fb_desc, &fb_face)
+	if os.getenv('WITTY_DISABLE_FONT_CACHE') != '1' {
+		cached_fb := fc.discover_fallback_cached(fb_desc) or {
+			assert false, 'expected persistent fallback cache hit'
+			return
+		}
+		assert cached_fb.has_value
+		assert cached_fb.face.path.len > 0
+		assert cached_fb.face.codepoints[0x0041]
+	}
+}

@@ -598,7 +598,7 @@ pub fn (self Entry) has_codepoint(cp u32, p_mode PresentationMode) bool {
 fn (self Entry) has_codepoint_explicit(cp u32, p Presentation) bool {
 	return match self.face {
 		Face {
-			index := self.face.glyph_index(cp) or { return false }
+			index := self.face.glyph_id(cp) or { return false }
 			match p {
 				.text { !self.face.is_color_glyph(index) }
 				.emoji { self.face.is_color_glyph(index) }
@@ -611,7 +611,7 @@ fn (self Entry) has_codepoint_explicit(cp u32, p Presentation) bool {
 // has_codepoint_any checks for a codepoint with any presentation.
 fn (self Entry) has_codepoint_any(cp u32) bool {
 	return match self.face {
-		Face { self.face.glyph_index(cp) != none }
+		Face { self.face.glyph_id(cp) != none }
 		DeferredFace { self.face.has_codepoint(cp, none) }
 	}
 }
@@ -760,6 +760,24 @@ pub fn (s FontSyntheticStyle) format_entry() string {
 // Collection
 // ============================================================
 
+pub enum PendingEmbeddedKind as u8 {
+	text_style
+	symbols
+	emoji_color
+	emoji_text
+}
+
+// PendingEmbeddedFace defers memory-face initialization and metrics
+// extraction for built-in fallback fonts until a lookup misses the
+// configured primary font faces.
+pub struct PendingEmbeddedFace {
+pub:
+	kind       PendingEmbeddedKind = .text_style
+	data       []u8
+	variations []Variation
+	opts       AddOptions
+}
+
 // Collection is a list of faces of different styles, ordered by priority.
 pub struct Collection {
 pub mut:
@@ -768,6 +786,8 @@ pub mut:
 	bold_faces        []&EntryOrAlias
 	italic_faces      []&EntryOrAlias
 	bold_italic_faces []&EntryOrAlias
+	// Deferred embedded fallback faces materialized on first fallback lookup.
+	pending_embedded []PendingEmbeddedFace
 	// The metric modifiers to use for this collection.
 	// Call update_metrics() to recompute after making changes.
 	metric_modifiers MetricsModifierSet
@@ -807,6 +827,7 @@ pub fn (mut self Collection) deinit() {
 	self.bold_faces = []
 	self.italic_faces = []
 	self.bold_italic_faces = []
+	self.pending_embedded = []
 
 	if mut lo := self.load_options {
 		lo.deinit()
@@ -856,8 +877,13 @@ pub fn (mut self Collection) add(face Face, opts AddOptions) !Index {
 
 	mut owned_face := face
 
-	// Scale factor to adjust the size of the added face.
-	scale_factor := self.scale_factor(owned_face.get_metrics(), opts.size_adjustment)
+	// Scale factor to adjust the size of the added face. Skip expensive
+	// glyph-by-glyph metrics measurement when no size adjustment is requested.
+	scale_factor := if opts.size_adjustment == .none_ {
+		1.0
+	} else {
+		self.scale_factor(owned_face.get_metrics(), opts.size_adjustment)
+	}
 
 	// If we have load options, we update the size to ensure
 	// it matches and is normalized to the primary if possible.
@@ -878,6 +904,117 @@ pub fn (mut self Collection) add(face Face, opts AddOptions) !Index {
 	}))
 
 	return Index.init(opts.style, u16(count))
+}
+
+// add_pending_embedded queues an embedded fallback face to be materialized
+// lazily on the first glyph lookup that misses configured faces.
+pub fn (mut self Collection) add_pending_embedded(pending PendingEmbeddedFace) {
+	self.pending_embedded << pending
+}
+
+// has_pending_embedded returns true if any embedded fallback faces have not
+// yet been materialized.
+pub fn (self &Collection) has_pending_embedded() bool {
+	return self.pending_embedded.len > 0
+}
+
+// ensure_embedded_fallbacks materializes any queued embedded fallback faces.
+pub fn (mut self Collection) ensure_embedded_fallbacks() ! {
+	if self.pending_embedded.len == 0 {
+		return
+	}
+	lo := self.load_options or {
+		return error('deferred loading unavailable')
+	}
+	pending := self.pending_embedded.clone()
+	self.pending_embedded.clear()
+	for item in pending {
+		self.materialize_pending_embedded(item, lo)!
+	}
+}
+
+fn (mut self Collection) materialize_pending_embedded(item PendingEmbeddedFace, lo LoadOptions) ! {
+	face := Face.init_mem(lo.library, item.data, lo.face_options())!
+	idx := self.add(face, item.opts)!
+	if item.variations.len > 0 {
+		mut loaded := self.get_face(idx)!
+		loaded.set_variations(item.variations, lo.face_options())!
+	}
+}
+
+fn (mut self Collection) materialize_pending_kind(kind PendingEmbeddedKind, style ?Style) !bool {
+	if self.pending_embedded.len == 0 {
+		return false
+	}
+	lo := self.load_options or {
+		return error('deferred loading unavailable')
+	}
+	mut remaining := []PendingEmbeddedFace{cap: self.pending_embedded.len}
+	mut loaded_any := false
+	for item in self.pending_embedded {
+		style_match := if s := style { item.opts.style == s } else { true }
+		if item.kind == kind && style_match {
+			self.materialize_pending_embedded(item, lo)!
+			loaded_any = true
+		} else {
+			remaining << item
+		}
+	}
+	self.pending_embedded = remaining
+	return loaded_any
+}
+
+fn is_low_emoji_candidate(cp u32) bool {
+	return cp == 0x00a9 || cp == 0x00ae || cp == 0x0023 || cp == 0x002a
+		|| (cp >= 0x0030 && cp <= 0x0039)
+}
+
+// ensure_embedded_fallbacks_for lazily materializes only the embedded fallback
+// faces relevant to the missed (cp, style, p_mode) lookup so normal ASCII,
+// bold, and italic terminal text never pays to parse multi-megabyte emoji or
+// symbol fonts.
+pub fn (mut self Collection) ensure_embedded_fallbacks_for(cp u32, style Style, p_mode PresentationMode) ! {
+	if self.pending_embedded.len == 0 {
+		return
+	}
+	if self.materialize_pending_kind(.text_style, style)! {
+		if self.get_index(cp, style, p_mode) != none {
+			return
+		}
+	}
+	if style != .regular {
+		return
+	}
+	wants_text := match p_mode {
+		PresentationModeAny { true }
+		PresentationModeDefault { p_mode.presentation == .text }
+		PresentationModeExplicit { p_mode.presentation == .text }
+	}
+	wants_emoji := match p_mode {
+		PresentationModeAny { true }
+		PresentationModeDefault { p_mode.presentation == .emoji }
+		PresentationModeExplicit { p_mode.presentation == .emoji }
+	}
+	if cp < 0x2000 && !is_low_emoji_candidate(cp) {
+		return
+	}
+	if wants_text && cp >= 0x2000 {
+		if self.materialize_pending_kind(.symbols, none)! {
+			if self.get_index(cp, style, p_mode) != none {
+				return
+			}
+		}
+	}
+	if wants_emoji {
+		if self.materialize_pending_kind(.emoji_color, none)! {
+			if self.get_index(cp, style, p_mode) != none {
+				return
+			}
+		}
+	}
+	if wants_text {
+		_ = self.materialize_pending_kind(.emoji_text, none)!
+	}
 }
 
 // add_deferred adds a deferred face to the collection.
@@ -1031,7 +1168,7 @@ pub fn (mut self Collection) complete_styles(synthetic_config FontSyntheticStyle
 
 		// We want a normal text font (not color-only).
 		// For mixed color/non-color fonts, accept if it has basic ASCII.
-		if !face.has_color() || face.glyph_index(u32(`A`)) != none {
+		if !face.has_color() || face.glyph_id(u32(`A`)) != none {
 			regular_entry = entry
 			break
 		}

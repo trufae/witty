@@ -7,6 +7,7 @@ import font
 import font.shaper as fontshaper
 import highlight
 import log
+import os
 import sync
 import terminal
 
@@ -14,7 +15,31 @@ $if macos && renderer_opengl ? {
 	import witty_macos as macos
 }
 
-$if !vinix ? && (renderer_opengl ? || (!renderer_metal ? && !macos && !ios)) {
+$if !vinix ? && !renderer_software ? && (renderer_opengl ? || (!renderer_metal ? && !macos && !ios)) {
+	import opengl
+
+	const gl_cull_face_cap = u32(0x0b44)
+	const gl_depth_test_cap = u32(0x0b71)
+	const gl_stencil_test_cap = u32(0x0b90)
+	const gl_scissor_test_cap = u32(0x0c11)
+
+	fn prepare_opengl_render_state(linear bool, width u32, height u32) {
+		// UI/Sokol passes disable GL_FRAMEBUFFER_SRGB on default passes and set
+		// glColorMask(true, true, true, false) via sokol_gl/gg. Restore full RGBA
+		// writes, viewport, and sRGB framebuffer encoding for our .srgba target.
+		opengl.color_mask(true, true, true, true)
+		opengl.disable(gl_scissor_test_cap) or {}
+		opengl.disable(gl_depth_test_cap) or {}
+		opengl.disable(gl_cull_face_cap) or {}
+		opengl.disable(gl_stencil_test_cap) or {}
+		opengl.viewport(0, 0, int(width), int(height)) or {}
+		if linear {
+			opengl.enable(opengl.gl_framebuffer_srgb) or {}
+		} else {
+			opengl.disable(opengl.gl_framebuffer_srgb) or {}
+		}
+	}
+
 	fn Renderer.init_opengl(opts RendererOpts) !Renderer {
 		mut font_shaper := fontshaper.NativeShaper.init_backend(opts.font_grid.backend(), font.ShaperOptions{
 			features: opts.config.font_features
@@ -27,28 +52,41 @@ $if !vinix ? && (renderer_opengl ? || (!renderer_metal ? && !macos && !ios)) {
 			font_shaper.deinit()
 			return err
 		}
-		post_shaders := load_from_files(opts.config.custom_shaders, .glsl) or {
-			log.warn('error loading custom shaders err=${err}')
-			[]string{}
-		}
-		mut shaders := api.init_shaders(post_shaders) or {
-			api.deinit()
-			font_shaper.deinit()
-			return err
-		}
-		has_custom_shaders := shaders.post_pipelines.len > 0
-		mut frames := []GLFrameState{cap: opengl_swap_chain_count}
-		for _ in 0 .. opengl_swap_chain_count {
-			frame := GLFrameState.init(&api, has_custom_shaders) or {
-				for mut initialized in frames {
-					initialized.deinit()
-				}
-				shaders.deinit()
+		software_requested := os.getenv('WITTY_RENDERER') == 'software'
+		detected_tier := api.refresh_capabilities()
+		use_software_fallback := software_requested || api.caps.major == 0
+			|| detected_tier == .unsupported
+		mut shaders := GLShaders{}
+		mut has_custom_shaders := false
+		mut frames := []GLFrameState{}
+		if !use_software_fallback {
+			glsl_ver := if api.tier == .gl33 { u32(330) } else { u32(430) }
+			post_shaders := load_from_files_for_glsl_version(opts.config.custom_shaders, .glsl,
+				glsl_ver) or {
+				log.warn('error loading custom shaders err=${err}')
+				[]string{}
+			}
+			shaders = api.init_shaders(post_shaders) or {
 				api.deinit()
 				font_shaper.deinit()
 				return err
 			}
-			frames << frame
+			has_custom_shaders = shaders.post_pipelines.len > 0
+			frames = []GLFrameState{cap: opengl_swap_chain_count}
+			for _ in 0 .. opengl_swap_chain_count {
+				frame := GLFrameState.init(&api, has_custom_shaders) or {
+					for mut initialized in frames {
+						initialized.deinit()
+					}
+					shaders.deinit()
+					api.deinit()
+					font_shaper.deinit()
+					return err
+				}
+				frames << frame
+			}
+		} else if opts.config.custom_shaders.items.len > 0 {
+			log.warn('Custom shaders require OpenGL 3.3+; software fallback active')
 		}
 
 		mut display_link := unsafe { &DisplayLink(nil) }
@@ -74,7 +112,12 @@ $if !vinix ? && (renderer_opengl ? || (!renderer_metal ? && !macos && !ios)) {
 			images:                 ImageRenderState.empty()
 			shaders:                shaders
 			frames:                 frames
-			frame_sema:             sync.new_semaphore_init(u32(opengl_swap_chain_count))
+			frame_sema:             if use_software_fallback {
+				unsafe { nil }
+			} else {
+				sync.new_semaphore_init(u32(opengl_swap_chain_count))
+			}
+			software_fallback:      use_software_fallback
 			config:                 opts.config
 			grid_metrics:           metrics
 			size:                   opts.size
@@ -119,7 +162,7 @@ $if !vinix ? && (renderer_opengl ? || (!renderer_metal ? && !macos && !ios)) {
 		if self.swap_chain_defunct {
 			return
 		}
-		self.drain_frame_semaphore(opengl_swap_chain_count)
+		self.drain_frame_semaphore(self.frames.len)
 		for mut frame in self.frames {
 			frame.deinit()
 		}
@@ -127,11 +170,23 @@ $if !vinix ? && (renderer_opengl ? || (!renderer_metal ? && !macos && !ios)) {
 	}
 
 	fn (mut self Renderer) draw_frame_opengl(sync_ bool) ! {
-		// OpenGL completes synchronously regardless of the requested mode.
-		_ = sync_
+		if self.software_fallback {
+			sw_w := self.size.screen.width
+			sw_h := self.size.screen.height
+			if sw_w > 0 && sw_h > 0 {
+				_ = self.draw_software_framebuffer_locked(sw_w, sw_h, sync_)
+			}
+			return
+		}
+
 		self.api.draw_frame_start()
 		defer {
 			self.api.draw_frame_end()
+		}
+
+		detected_tier := self.api.refresh_capabilities()
+		if detected_tier != .unsupported && detected_tier != self.shaders.tier {
+			self.reinitialize_shaders = true
 		}
 
 		surface_width, surface_height := self.api.surface_size()
@@ -163,16 +218,30 @@ $if !vinix ? && (renderer_opengl ? || (!renderer_metal ? && !macos && !ios)) {
 		self.frame_index = (self.frame_index + 1) % self.frames.len
 		mut frame_state := &self.frames[self.frame_index]
 
+		// Wait on this slot's previous GPU fence (from N-2 frames ago) before
+		// mutating its buffers/textures. On steady-state double-buffering the
+		// fence is already signaled and returns without stalling.
+		if frame_state.fence.is_valid() {
+			_ = frame_state.fence.client_wait(true, 1_000_000_000)
+			frame_state.fence.destroy()
+		}
+
 		if self.reinitialize_shaders {
 			self.reinitialize_shaders = false
 			self.api.release_gg()
 			self.shaders.deinit()
-			post_shaders := load_from_files(self.config.custom_shaders, .glsl) or {
+			glsl_ver := if self.api.tier == .gl33 { u32(330) } else { u32(430) }
+			post_shaders := load_from_files_for_glsl_version(self.config.custom_shaders, .glsl,
+				glsl_ver) or {
 				log.warn('error loading custom shaders err=${err}')
 				[]string{}
 			}
 			self.shaders = self.api.init_shaders(post_shaders)!
 			self.has_custom_shaders = self.shaders.post_pipelines.len > 0
+		}
+
+		if self.api.tier == .gl33 && frame_state.cells_bg.tbo_texture == 0 {
+			frame_state.cells_bg.init_tbo(.r32ui)!
 		}
 
 		if self.has_custom_shaders {
@@ -206,15 +275,16 @@ $if !vinix ? && (renderer_opengl ? || (!renderer_metal ? && !macos && !ios)) {
 		self.update_custom_shader_uniforms_for_frame()!
 
 		gpu_uniforms := gl_uniforms(self.uniforms)
-		frame_state.uniforms.sync_values([gpu_uniforms])!
+		frame_state.uniforms.sync_value(&gpu_uniforms)!
 		frame_state.cells_bg.sync_values(self.cells.bg_cells)!
-		fg_count := frame_state.cells.sync_from_array_lists(self.cells.fg_rows.lists)!
+		fg_count := frame_state.cells.sync_from_array_lists_staged(self.cells.fg_rows.lists,
+			mut self.cells_staging)!
 		if mut state := frame_state.custom_shader_state {
-			state.uniforms.sync_values([self.custom_shader_uniforms])!
+			state.uniforms.sync_value(&self.custom_shader_uniforms)!
 			frame_state.custom_shader_state = state
 		}
 		if frame_state.bg_image_buffer_modified != self.bg_image_buffer_modified {
-			frame_state.bg_image_buffer.sync_values([self.bg_image_buffer])!
+			frame_state.bg_image_buffer.sync_value(&self.bg_image_buffer)!
 			frame_state.bg_image_buffer_modified = self.bg_image_buffer_modified
 		}
 
@@ -241,60 +311,82 @@ $if !vinix ? && (renderer_opengl ? || (!renderer_metal ? && !macos && !ios)) {
 			}
 		}
 		mut pass := frame.render_pass(terminal_attachment)!
+		prepare_opengl_render_state(self.config.blending.is_linear(), surface_width,
+			surface_height)
 
 		if image := self.bg_image {
 			if image is ImageReady && image.texture.id != 0 {
-				pass.step(GLRenderStep{
-					pipeline: self.shaders.bg_image
-					uniforms: frame_state.uniforms
-					buffers:  [frame_state.bg_image_buffer]
-					textures: [image.texture]
-					draw:     GLDraw{
+				mut bg_step := GLRenderStepFast{
+					pipeline:      &self.shaders.bg_image
+					uniforms:      frame_state.uniforms
+					has_uniforms:  true
+					buffer_count:  1
+					texture_count: 1
+					draw:          GLDraw{
 						primitive:    .triangle
 						vertex_count: 3
 					}
-				})
+				}
+				bg_step.buffers[0] = frame_state.bg_image_buffer
+				bg_step.textures[0] = image.texture
+				pass.step_fast(mut bg_step)
 			}
 		} else {
-			pass.step(GLRenderStep{
-				pipeline: self.shaders.bg_color
-				uniforms: frame_state.uniforms
-				buffers:  [GLBuffer{}, frame_state.cells_bg]
-				draw:     GLDraw{
+			mut bg_step := GLRenderStepFast{
+				pipeline:     &self.shaders.bg_color
+				uniforms:     frame_state.uniforms
+				has_uniforms: true
+				buffer_count: 2
+				draw:         GLDraw{
 					primitive:    .triangle
 					vertex_count: 3
 				}
-			})
+			}
+			bg_step.buffers[1] = frame_state.cells_bg
+			pass.step_fast(mut bg_step)
 		}
 
-		self.images.draw(&self.api, self.shaders.image, mut pass, .kitty_below_bg)
-		pass.step(GLRenderStep{
-			pipeline: self.shaders.cell_bg
-			uniforms: frame_state.uniforms
-			buffers:  [GLBuffer{}, frame_state.cells_bg]
-			draw:     GLDraw{
+		self.images.draw(&self.api, mut self.shaders.image, mut frame_state.image_vertex_buffer,
+			mut pass, .kitty_below_bg)
+		mut cell_bg_step := GLRenderStepFast{
+			pipeline:     &self.shaders.cell_bg
+			uniforms:     frame_state.uniforms
+			has_uniforms: true
+			buffer_count: 2
+			draw:         GLDraw{
 				primitive:    .triangle
 				vertex_count: 3
 			}
-		})
-		self.images.draw(&self.api, self.shaders.image, mut pass, .kitty_below_text)
-		pass.step(GLRenderStep{
-			pipeline: self.shaders.cell_text
-			uniforms: frame_state.uniforms
-			buffers:  [frame_state.cells, frame_state.cells_bg]
-			textures: [frame_state.grayscale, frame_state.color]
-			draw:     GLDraw{
+		}
+		cell_bg_step.buffers[1] = frame_state.cells_bg
+		pass.step_fast(mut cell_bg_step)
+		self.images.draw(&self.api, mut self.shaders.image, mut frame_state.image_vertex_buffer,
+			mut pass, .kitty_below_text)
+		mut cell_text_step := GLRenderStepFast{
+			pipeline:      &self.shaders.cell_text
+			uniforms:      frame_state.uniforms
+			has_uniforms:  true
+			buffer_count:  2
+			texture_count: 2
+			draw:          GLDraw{
 				primitive:      .triangle_strip
 				vertex_count:   4
 				instance_count: fg_count
 			}
-		})
-		self.images.draw(&self.api, self.shaders.image, mut pass, .kitty_above_text)
-		self.images.draw(&self.api, self.shaders.image, mut pass, .overlay)
+		}
+		cell_text_step.buffers[0] = frame_state.cells
+		cell_text_step.buffers[1] = frame_state.cells_bg
+		cell_text_step.textures[0] = frame_state.grayscale
+		cell_text_step.textures[1] = frame_state.color
+		pass.step_fast(mut cell_text_step)
+		self.images.draw(&self.api, mut self.shaders.image, mut frame_state.image_vertex_buffer,
+			mut pass, .kitty_above_text)
+		self.images.draw(&self.api, mut self.shaders.image, mut frame_state.image_vertex_buffer,
+			mut pass, .overlay)
 		pass.complete()
 
 		if mut state := frame_state.custom_shader_state {
-			for index, pipeline in self.shaders.post_pipelines {
+			for index, _ in self.shaders.post_pipelines {
 				mut attachment := GLRenderAttachment{
 					target:      GLRenderAttachmentTarget(frame_state.target)
 					clear_color: [f32(0), 0, 0, 0]!
@@ -306,23 +398,29 @@ $if !vinix ? && (renderer_opengl ? || (!renderer_metal ? && !macos && !ios)) {
 					}
 				}
 				mut post_pass := frame.render_pass(attachment)!
-				post_pass.step(GLRenderStep{
-					pipeline: pipeline
-					uniforms: state.uniforms
-					textures: [state.back_texture]
-					samplers: [state.sampler]
-					draw:     GLDraw{
+				prepare_opengl_render_state(self.config.blending.is_linear(), surface_width,
+					surface_height)
+				mut post_step := GLRenderStepFast{
+					pipeline:      &self.shaders.post_pipelines[index]
+					uniforms:      state.uniforms
+					has_uniforms:  true
+					texture_count: 1
+					sampler_count: 1
+					draw:          GLDraw{
 						primitive:    .triangle
 						vertex_count: 3
 					}
-				})
+				}
+				post_step.textures[0] = state.back_texture
+				post_step.samplers[0] = state.sampler
+				post_pass.step_fast(mut post_step)
 				post_pass.complete()
 				state.swap()
 			}
 			frame_state.custom_shader_state = state
 		}
 
-		frame.complete(sync_)
+		frame.complete_async(sync_, mut frame_state.fence)
 		self.frame_completed(if frame.healthy { .healthy } else { .unhealthy })
 		frame_submitted = true
 	}

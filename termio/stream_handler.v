@@ -170,6 +170,80 @@ pub fn (mut self StreamHandler) vt_print_run(run []u32) ! {
 	self.terminal.print_ascii_run(run)!
 }
 
+@[inline]
+pub fn (mut self StreamHandler) vt_print_ascii_bytes(run []u8) ! {
+	self.terminal.print_ascii_bytes(run)!
+}
+
+@[inline]
+pub fn (mut self StreamHandler) vt_linefeed() ! {
+	self.linefeed()!
+}
+
+@[inline]
+pub fn (mut self StreamHandler) vt_carriage_return() {
+	self.terminal.carriage_return()
+}
+
+@[inline]
+pub fn (mut self StreamHandler) vt_backspace() {
+	self.terminal.backspace()
+}
+
+@[inline]
+pub fn (mut self StreamHandler) vt_horizontal_tab(count u16) {
+	self.horizontal_tab(count)
+}
+
+@[inline]
+pub fn (mut self StreamHandler) vt_cursor_up(value u16) {
+	self.terminal.cursor_up(value)
+}
+
+@[inline]
+pub fn (mut self StreamHandler) vt_cursor_down(value u16) {
+	self.terminal.cursor_down(value)
+}
+
+@[inline]
+pub fn (mut self StreamHandler) vt_cursor_left(value u16) {
+	self.terminal.cursor_left(value)
+}
+
+@[inline]
+pub fn (mut self StreamHandler) vt_cursor_right(value u16) {
+	self.terminal.cursor_right(value)
+}
+
+@[inline]
+pub fn (mut self StreamHandler) vt_cursor_pos(row u16, col u16) {
+	self.terminal.set_cursor_pos(row, col)
+}
+
+@[noinline]
+fn log_sgr_unknown(attr terminal.SgrAttribute) {
+	log.warn('unimplemented or unknown SGR attribute: ${attr}')
+}
+
+@[noinline]
+fn log_sgr_error(attr terminal.SgrAttribute, err IError) {
+	log.warn('error setting attribute ${attr}: ${err}')
+}
+
+@[inline]
+pub fn (mut self StreamHandler) vt_set_attribute(attr terminal.SgrAttribute) ! {
+	match attr {
+		terminal.SgrUnknown {
+			// We optimize for the happy path scenario here, since
+			// unknown/invalid SGRs aren't that common in the wild.
+			log_sgr_unknown(attr)
+		}
+		else {
+			self.terminal.set_attribute(attr) or { log_sgr_error(attr, err) }
+		}
+	}
+}
+
 pub fn (mut self StreamHandler) vt(action terminal.ActionKey, value terminal.ActionValue) ! {
 	// The branch hints here are based on real world data
 	// which indicates that the most common actions are:
@@ -596,18 +670,7 @@ pub fn (mut self StreamHandler) vt(action terminal.ActionKey, value terminal.Act
 		}
 		.set_attribute {
 			if value is terminal.SgrAttribute {
-				match value {
-					terminal.SgrUnknown {
-						// We optimize for the happy path scenario here, since
-						// unknown/invalid SGRs aren't that common in the wild.
-						log.warn('unimplemented or unknown SGR attribute: ${value}')
-					}
-					else {
-						self.terminal.set_attribute(value) or {
-							log.warn('error setting attribute ${value}: ${err}')
-						}
-					}
-				}
+				self.vt_set_attribute(value)!
 			}
 		}
 		.dcs_hook {
@@ -850,6 +913,7 @@ fn (mut self StreamHandler) bell() {
 	self.surface_message_writer(apprt.SurfaceMessageRingBell{})
 }
 
+@[inline]
 fn (mut self StreamHandler) horizontal_tab(count u16) {
 	for _ in 0 .. int(count) {
 		x := self.terminal.screens.active.cursor.x
@@ -870,20 +934,24 @@ fn (mut self StreamHandler) horizontal_tab_back(count u16) {
 	}
 }
 
+@[inline]
 fn (mut self StreamHandler) linefeed() ! {
 	// Small optimization: call index instead of linefeed because they're
 	// identical and this avoids one layer of function call overhead.
 	self.terminal.index()!
 }
 
+@[inline]
 pub fn (mut self StreamHandler) reverse_index() ! {
 	self.terminal.reverse_index()
 }
 
+@[inline]
 pub fn (mut self StreamHandler) index() ! {
 	self.terminal.index()!
 }
 
+@[inline]
 pub fn (mut self StreamHandler) next_line() ! {
 	self.terminal.index()!
 	self.terminal.carriage_return()
@@ -1284,7 +1352,7 @@ fn (mut self StreamHandler) window_title(title string) ! {
 	// Special handling for the empty title. We treat the empty title
 	// as resetting to as if we never saw a title. Other terminals
 	// behave this way too (e.g. iTerm2).
-	if title.len == 0 {
+	if title == '' {
 		// If we have a pwd then we set the title as the pwd else
 		// we just set it to blank.
 		pwd := self.terminal.get_pwd() or { '' }
@@ -1361,7 +1429,7 @@ fn (mut self StreamHandler) semantic_prompt(cmd osc.SemanticPrompt) ! {
 fn (mut self StreamHandler) report_pwd(url string) ! {
 	// Special handling for the empty URL. We treat the empty URL
 	// as resetting the pwd as if we never saw a pwd.
-	if url.len == 0 {
+	if url == '' {
 		// Blank value can never fail because no allocs happen.
 		self.terminal.set_pwd('') or { panic('unreachable') }
 
@@ -1636,7 +1704,7 @@ fn (mut self StreamHandler) kitty_color_report(request osc.KittyColorOSC) ! {
 			osc.KittyColorQuery {
 				key := item.key
 				// If the writer buffer is empty, we need to write our prefix
-				if stream.len == 0 {
+				if stream == '' {
 					stream += '\x1b]21'
 				}
 
@@ -1726,7 +1794,7 @@ fn (mut self StreamHandler) kitty_color_report(request osc.KittyColorOSC) ! {
 	}
 
 	// If we had any writes to our buffer, we queue them now
-	if stream.len > 0 {
+	if stream != '' {
 		stream += request.terminator.string()
 		self.message_writer(MessageWriteAlloc{ data: stream })
 	}

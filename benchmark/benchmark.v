@@ -81,11 +81,19 @@ pub mut:
 	data          ?string
 }
 
+pub enum TerminalStreamMode as u8 {
+	hot
+	cold
+}
+
 pub struct TerminalStreamOptions {
 pub mut:
-	terminal_rows u16 = 80
-	terminal_cols u16 = 120
-	data          ?string
+	mode                 TerminalStreamMode = .hot
+	terminal_rows        u16                = 80
+	terminal_cols        u16                = 120
+	max_scrollback       uint               = 10_000
+	max_scrollback_lines uint
+	data                 ?string
 }
 
 pub struct TerminalParserOptions {
@@ -637,12 +645,25 @@ mut:
 	data DataFile
 }
 
+// Create a TerminalStream benchmark instance with hot or cold scrollback limits.
 pub fn TerminalStream.create(opts TerminalStreamOptions) !&TerminalStream {
+	mut eff_scrollback := opts.max_scrollback
+	mut eff_lines := opts.max_scrollback_lines
+	if opts.mode == .cold {
+		if eff_scrollback <= 10_000 {
+			eff_scrollback = 64_000_000
+		}
+		if eff_lines == 0 {
+			eff_lines = 1_000_000
+		}
+	}
 	mut ptr := &TerminalStream{
 		opts:     opts
 		terminal: terminal.Terminal.init(terminal.Options{
-			rows: opts.terminal_rows
-			cols: opts.terminal_cols
+			rows:                 opts.terminal_rows
+			cols:                 opts.terminal_cols
+			max_scrollback:       eff_scrollback
+			max_scrollback_lines: eff_lines
 		})!
 	}
 	// The source's stream holds a pointer to the handler stored beside it;
@@ -727,6 +748,59 @@ pub fn (mut self TerminalStreamHandler) vt_print(value terminal.ActionPrint) ! {
 @[inline]
 pub fn (mut self TerminalStreamHandler) vt_print_run(run []u32) ! {
 	self.t.print_ascii_run(run)!
+}
+
+@[inline]
+pub fn (mut self TerminalStreamHandler) vt_print_ascii_bytes(run []u8) ! {
+	self.t.print_ascii_bytes(run)!
+}
+
+@[inline]
+pub fn (mut self TerminalStreamHandler) vt_linefeed() ! {
+	self.t.linefeed()!
+}
+
+@[inline]
+pub fn (mut self TerminalStreamHandler) vt_carriage_return() {
+	self.t.carriage_return()
+}
+
+@[inline]
+pub fn (mut self TerminalStreamHandler) vt_backspace() {
+	self.t.backspace()
+}
+
+@[inline]
+pub fn (mut self TerminalStreamHandler) vt_horizontal_tab(count u16) {
+	if self.readonly.terminal == unsafe { nil } && self.t != unsafe { nil } {
+		self.readonly.terminal = self.t
+	}
+	self.readonly.vt_horizontal_tab(count)
+}
+
+@[inline]
+pub fn (mut self TerminalStreamHandler) vt_cursor_up(value u16) {
+	self.t.cursor_up(value)
+}
+
+@[inline]
+pub fn (mut self TerminalStreamHandler) vt_cursor_down(value u16) {
+	self.t.cursor_down(value)
+}
+
+@[inline]
+pub fn (mut self TerminalStreamHandler) vt_cursor_left(value u16) {
+	self.t.cursor_left(value)
+}
+
+@[inline]
+pub fn (mut self TerminalStreamHandler) vt_cursor_right(value u16) {
+	self.t.cursor_right(value)
+}
+
+@[inline]
+pub fn (mut self TerminalStreamHandler) vt_cursor_pos(row u16, col u16) {
+	self.t.set_cursor_pos(row, col)
 }
 
 pub fn (mut self TerminalStreamHandler) vt(action terminal.ActionKey, value terminal.ActionValue) ! {

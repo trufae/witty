@@ -1,15 +1,56 @@
 module ui_runtime
 
+import configpkg
 import gg
 import log
+import os
 import renderer
 import sokol.sapp
 import terminal
 import ui
 
+pub fn effective_window_app_id(config &configpkg.Config) string {
+	return config.class or { default_window_class() }
+}
+
+pub fn effective_x11_instance_name(config &configpkg.Config) string {
+	return config.x11_instance_name or { 'witty' }
+}
+
+pub fn effective_window_title(config &configpkg.Config) string {
+	if title := config.title {
+		if title.len > 0 {
+			return title
+		}
+	}
+	return 'Witty'
+}
+
+pub fn effective_window_alpha(config &configpkg.Config) bool {
+	if config.background_opacity < 1.0 {
+		return true
+	}
+	$if linux {
+		if os.getenv('WAYLAND_DISPLAY').len > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 fn run_window(mut app App) {
+	check_display_available() or {
+		app.failure = err
+		return
+	}
 	config := app.runtime.config
 	path := app.screenshot
+	app_id := effective_window_app_id(&config)
+	instance_name := effective_x11_instance_name(&config)
+	$if linux {
+		os.setenv('SAPP_APP_ID', app_id, false)
+		os.setenv('RESOURCE_NAME', instance_name, false)
+	}
 	mut width, mut height := 800, 600
 	$if windows {
 		if path == '' && !config.fullscreen && config.window_width > 0 && config.window_height > 0 {
@@ -27,13 +68,13 @@ fn run_window(mut app App) {
 	$if macos {
 		ui.set_window_surface_renderer(render_window_pane)
 	}
-	ui.run_window_with_options(ui.WindowOptions{
-		title:                'Witty'
+	mut window_opts := ui.WindowOptions{
+		title:                effective_window_title(&config)
 		width:                width
 		height:               height
 		sample_count:         1
 		background:           true
-		gl:                   $if macos { sapp.GlDesc{} } $else {
+		gl:                   $if macos || renderer_software ? { sapp.GlDesc{} } $else {
 			sapp.GlDesc{
 				major_version: renderer.opengl_min_version_major
 				minor_version: renderer.opengl_min_version_minor
@@ -42,9 +83,51 @@ fn run_window(mut app App) {
 		fullscreen:           path == '' && config.fullscreen
 		borderless:           path != '' || config.window_decoration == .none_
 		macos_hidden_window:  $if macos { path != '' } $else { false }
-		defer_font_init:      $if macos { true } $else { false }
+		defer_font_init:      true
 		render_root_surfaces: $if macos { true } $else { false }
-	}, build_screen, handle_control)
+	}
+	want_alpha := effective_window_alpha(&config)
+	$for field in ui.WindowOptions.fields {
+		$if field.name == 'alpha' {
+			window_opts = ui.WindowOptions{
+				...window_opts
+				alpha: want_alpha
+			}
+		}
+		$if field.name == 'app_id' {
+			window_opts = ui.WindowOptions{
+				...window_opts
+				app_id: app_id
+			}
+		}
+	}
+	ui.run_window_with_options(window_opts, build_screen, handle_control)
+}
+
+fn detect_runtime_renderer_fallback(mut app App) {
+	$if (linux || windows) && !vinix ? {
+		$if renderer_software ? {
+			app.software_fallback = true
+		} $else {
+			if os.getenv('WITTY_RENDERER') == 'software' {
+				app.software_fallback = true
+				return
+			}
+			gl_major := C.sapp_gl_get_major_version()
+			gl_minor := C.sapp_gl_get_minor_version()
+			if gl_major > 0
+				&& (gl_major * 10 + gl_minor) < (renderer.opengl_min_version_major * 10 + renderer.opengl_min_version_minor) {
+				log.warn('OpenGL ${gl_major}.${gl_minor} context below 3.3; enabling software fallback')
+				app.software_fallback = true
+				return
+			}
+			renderer.negotiate_opengl_context(unsafe { nil }) or {
+				log.warn('OpenGL 3.3+ context negotiation failed (${err}); enabling software fallback')
+				app.software_fallback = true
+			}
+		}
+	}
+	_ = app
 }
 
 fn set_window_title(title string) { gg.set_window_title(title) }
@@ -102,7 +185,11 @@ fn (mut app App) draw(mut pane Pane, scale f64) ! {
 		size_in_pixels(pane.frame, scale)
 	}
 	prepare_pane_size(mut pane, size, scale)!
-	prepare_draw(size)!
+	$if macos {
+		prepare_draw(size)!
+	} $else {
+		prepare_draw_for_pane(pane, size)!
+	}
 	if app.screenshot != '' {
 		pane.surface.draw()!
 	} else {

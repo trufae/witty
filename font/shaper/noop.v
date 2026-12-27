@@ -39,8 +39,10 @@ fn (mut self NoopRunState) reset() {
 pub fn NoopShaper.init(opts font.ShaperOptions) !NoopShaper {
 	_ = opts
 	return NoopShaper{
-		cell_buf: []font.ShapeCell{}
-		run_state: NoopRunState{}
+		cell_buf:  []font.ShapeCell{cap: 256}
+		run_state: NoopRunState{
+			codepoints: []NoopCodepoint{cap: 256}
+		}
 	}
 }
 
@@ -109,7 +111,7 @@ pub fn (mut self NoopShaper) shape(run font.TextRun) ![]font.ShapeCell {
 	mut grid := unsafe { run.grid }
 	face := grid.resolver.collection.get_face(run.font_index)!
 	for entry in state.codepoints {
-		glyph_index := face.glyph_index(entry.codepoint) or {
+		glyph_index := face.glyph_id(entry.codepoint) or {
 			return error('text run contains an unsupported codepoint')
 		}
 		self.cell_buf << font.ShapeCell{

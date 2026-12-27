@@ -2,8 +2,32 @@ module renderer
 
 import font
 import opengl
+import os
 
-$if renderer_opengl ?|| ( !renderer_metal ?&& !macos && !ios ) {
+$if linux && !renderer_metal ? && !vinix ? && !renderer_software ? {
+	import configpkg
+	import dl
+	import sync
+	import terminal
+
+	fn C.glScissor(x int, y int, width int, height int)
+
+	type EglGetProcAddr = fn (&char) voidptr
+	type EglGetPlatformDisplay = fn (u32, voidptr, voidptr) voidptr
+	type EglInit = fn (voidptr, &i32, &i32) u32
+	type EglBindAPI = fn (u32) u32
+	type EglChooseConfig = fn (voidptr, &i32, &voidptr, i32, &i32) u32
+	type EglCreateContext = fn (voidptr, voidptr, voidptr, &i32) voidptr
+	type EglMakeCurrent = fn (voidptr, voidptr, voidptr, voidptr) u32
+	type EglDestroyContext = fn (voidptr, voidptr) u32
+	type EglTerminate = fn (voidptr) u32
+}
+
+fn C.witty_gl_test_resolver_pointer() voidptr
+fn C.witty_gl_test_resolver_gl33_pointer() voidptr
+fn C.witty_gl_test_resolver_gl21_pointer() voidptr
+
+$if !vinix ? && !renderer_software ? && (renderer_opengl ?|| ( !renderer_metal ?&& !macos && !ios )) {
 	fn test_image_texture_format_source_layout_and_ordinals() {
 		assert sizeof(ImageTextureFormat) == 1
 		assert u8(ImageTextureFormat.gray) == 0
@@ -175,10 +199,68 @@ $if renderer_opengl ?|| ( !renderer_metal ?&& !macos && !ios ) {
 	}
 
 	fn test_opengl_shader_include_expansion_matches_source_preprocessor() {
-		expanded := expand_gl_shader(gl_cell_text_vertex_shader_raw)
-		assert expanded.starts_with('#version 430 core')
-		assert !expanded.starts_with('#include "common.glsl"')
-		assert expanded.contains('layout(location = 0) in uvec2 glyph_pos;')
+		assert opengl_min_version_major == 3
+		assert opengl_min_version_minor == 3
+		assert opengl_preferred_version_major == 4
+		assert opengl_preferred_version_minor == 3
+		assert opengl_swap_chain_count == 2
+
+		expanded33 := expand_gl_shader_for_tier(gl_cell_text_vertex_shader_raw, .gl33)
+		assert expanded33.starts_with('#version 330 core')
+		assert !expanded33.starts_with('#include "common.glsl"')
+		assert expanded33.contains('layout(std140) uniform Globals')
+		assert expanded33.contains('uniform usamplerBuffer bg_cells;')
+		assert expanded33.contains('texelFetch(bg_cells')
+		assert expanded33.contains('layout(location = 0) in uvec2 glyph_pos;')
+
+		// Ensure no GL 3.3 shader contains GL 4.2+ layout(binding=...) outside #ifdef WITTY_GL_430.
+		shaders := [
+			gl_bg_color_fragment_shader_raw,
+			gl_cell_bg_fragment_shader_raw,
+			gl_cell_text_vertex_shader_raw,
+			gl_cell_text_fragment_shader_raw,
+			gl_image_vertex_shader_raw,
+			gl_image_fragment_shader_raw,
+			gl_bg_image_vertex_shader_raw,
+			gl_bg_image_fragment_shader_raw,
+		]
+		for raw in shaders {
+			src33 := expand_gl_shader_for_tier(raw, .gl33)
+			assert src33.starts_with('#version 330 core')
+			for line in src33.split_into_lines() {
+				trimmed := line.trim_space()
+				if trimmed.contains('layout(binding') {
+					// Only permitted inside #ifdef WITTY_GL_430 blocks.
+					assert src33.contains('#ifdef WITTY_GL_430')
+				}
+			}
+		}
+
+		expanded43 := expand_gl_shader_for_tier(gl_cell_text_vertex_shader_raw, .gl43)
+		assert expanded43.starts_with('#version 430 core')
+		assert expanded43.contains('#define WITTY_GL_430 1')
+		assert expanded43.contains('layout(binding = 1, std430) readonly buffer bg_cells')
+	}
+
+	fn test_opengl_context_negotiation_and_khr_debug_gating() ! {
+		caps43 := negotiate_opengl_context(C.witty_gl_test_resolver_pointer())!
+		assert caps43.major == 4 && caps43.minor == 3
+		assert opengl.select_shader_tier(caps43) == .gl43
+		opengl.unload()
+
+		// OpenGL 3.3 without GL_KHR_debug or SSBO must succeed cleanly.
+		caps33 := negotiate_opengl_context(C.witty_gl_test_resolver_gl33_pointer())!
+		assert caps33.major == 3 && caps33.minor == 3
+		assert !caps33.has_khr_debug
+		assert opengl.select_shader_tier(caps33) == .gl33
+		opengl.unload()
+
+		// OpenGL 2.1 must fail negotiation cleanly so callers fall back to software.
+		if _ := negotiate_opengl_context(C.witty_gl_test_resolver_gl21_pointer()) {
+			assert false, 'OpenGL 2.1 should fail capability negotiation'
+		} else {
+			assert err.msg().contains('OpenGL 2.1')
+		}
 	}
 
 	fn test_opengl_shader_vertex_layouts_match_source() {
@@ -248,5 +330,250 @@ $if renderer_opengl ?|| ( !renderer_metal ?&& !macos && !ios ) {
 		}
 		assert bg.opacity == 0.5
 		assert bg.info.packed() == u8(8 | (2 << 4) | (1 << 6))
+	}
+
+	fn test_renderer_init_falls_back_cleanly_on_gl21_or_witty_renderer_software() ! {
+		mut library := font.Library.init()!
+		defer { library.deinit() }
+		mut collection := font.Collection.init()
+		collection.load_options = font.LoadOptions{
+			library: library
+			size:    font.DesiredSize{
+				points: 12
+				xdpi:   96
+				ydpi:   96
+			}
+		}
+		load_opts := collection.load_options or { return error('missing font load options') }
+		collection.add(font.Face.init_mem(library, font.embedded_regular, load_opts.face_options())!, font.AddOptions{
+			style:           .regular
+			fallback:        false
+			size_adjustment: .none_
+		})!
+		mut grid := font.SharedGrid.init(font.CodepointResolver{
+			collection: collection
+		})!
+		defer { grid.deinit() }
+
+		// 1. Mock OpenGL 2.1 loaded -> Renderer.init must auto-switch to software
+		// fallback without invoking GL 3.3/4.3 entry points, draw, and deinit cleanly.
+		_ = opengl.load(C.witty_gl_test_resolver_gl21_pointer())!
+		defer { opengl.unload() }
+		mut render_gl21 := Renderer.init(RendererOpts{
+			font_grid: &grid
+			size:      Size{
+				screen: ScreenSize{ width: 32, height: 16 }
+				cell:   CellSize{ width: 8, height: 16 }
+			}
+		})!
+		assert render_gl21.is_software_fallback()
+		assert render_gl21.is_software()
+		assert render_gl21.frames.len == 0
+		render_gl21.draw_frame(false)!
+		rgba21, w21, h21 := render_gl21.software_framebuffer_rgba()
+		assert w21 == 32 && h21 == 16 && rgba21.len == 32 * 16 * 4
+		render_gl21.deinit()
+
+		// 2. WITTY_RENDERER=software with unloaded GL -> surface_init & Renderer.init
+		// must succeed in software fallback without touching GL.
+		opengl.unload()
+		old := os.getenv_opt('WITTY_RENDERER')
+		os.setenv('WITTY_RENDERER', 'software', true)
+		defer {
+			if prev := old {
+				os.setenv('WITTY_RENDERER', prev, true)
+			} else {
+				os.unsetenv('WITTY_RENDERER')
+			}
+		}
+		surface_init()!
+		mut render_sw := Renderer.init(RendererOpts{
+			font_grid: &grid
+			size:      Size{
+				screen: ScreenSize{ width: 24, height: 16 }
+				cell:   CellSize{ width: 8, height: 16 }
+			}
+		})!
+		assert render_sw.is_software_fallback()
+		render_sw.draw_frame(false)!
+		render_sw.deinit()
+	}
+
+	$if linux {
+		fn abs_diff_u8(a u8, b u8) int {
+			return if a > b { int(a) - int(b) } else { int(b) - int(a) }
+		}
+	}
+
+	fn test_opengl_screenshot_preserves_opaque_alpha_and_srgb_after_ui_dirty_state() ! {
+		$if linux {
+			egl := dl.open('libEGL.so.1', dl.rtld_lazy)
+			if egl == unsafe { nil } {
+				return
+			}
+			defer { dl.close(egl) }
+
+			p_get_proc_addr := dl.sym(egl, 'eglGetProcAddress')
+			p_init := dl.sym(egl, 'eglInitialize')
+			p_bind_api := dl.sym(egl, 'eglBindAPI')
+			p_choose_cfg := dl.sym(egl, 'eglChooseConfig')
+			p_create_ctx := dl.sym(egl, 'eglCreateContext')
+			p_make_cur := dl.sym(egl, 'eglMakeCurrent')
+			p_destroy_ctx := dl.sym(egl, 'eglDestroyContext')
+			p_term := dl.sym(egl, 'eglTerminate')
+			if p_get_proc_addr == unsafe { nil } || p_init == unsafe { nil }
+				|| p_bind_api == unsafe { nil } || p_choose_cfg == unsafe { nil }
+				|| p_create_ctx == unsafe { nil } || p_make_cur == unsafe { nil }
+				|| p_destroy_ctx == unsafe { nil } || p_term == unsafe { nil } {
+				return
+			}
+
+			egl_get_proc := EglGetProcAddr(p_get_proc_addr)
+			p_get_plat := egl_get_proc(c'eglGetPlatformDisplayEXT')
+			if p_get_plat == unsafe { nil } {
+				return
+			}
+			dpy := EglGetPlatformDisplay(p_get_plat)(u32(0x31dd), unsafe { nil }, unsafe { nil })
+			if dpy == unsafe { nil } {
+				return
+			}
+			defer {
+				_ = EglTerminate(p_term)(dpy)
+			}
+			mut maj := i32(0)
+			mut min_ := i32(0)
+			if EglInit(p_init)(dpy, &maj, &min_) == 0 {
+				return
+			}
+			if EglBindAPI(p_bind_api)(u32(0x30a2)) == 0 {
+				return
+			}
+			cfg_attrs := [i32(0x3040), 0x0008, 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3038]!
+			mut cfg := unsafe { nil }
+			mut num_cfg := i32(0)
+			if EglChooseConfig(p_choose_cfg)(dpy, &cfg_attrs[0], &cfg, 1, &num_cfg) == 0 || num_cfg < 1 {
+				return
+			}
+			ctx_attrs := [i32(0x3098), 3, 0x30fb, 3, 0x30fd, 1, 0x3038]!
+			ctx := EglCreateContext(p_create_ctx)(dpy, cfg, unsafe { nil }, &ctx_attrs[0])
+			if ctx == unsafe { nil } {
+				return
+			}
+			defer {
+				_ = EglDestroyContext(p_destroy_ctx)(dpy, ctx)
+			}
+			if EglMakeCurrent(p_make_cur)(dpy, unsafe { nil }, unsafe { nil }, ctx) == 0 {
+				return
+			}
+			defer {
+				_ = EglMakeCurrent(p_make_cur)(dpy, unsafe { nil }, unsafe { nil }, unsafe { nil })
+			}
+
+			// Ensure WITTY_RENDERER is not forced to software in this test.
+			old_renderer := os.getenv_opt('WITTY_RENDERER')
+			os.unsetenv('WITTY_RENDERER')
+			defer {
+				if prev := old_renderer {
+					os.setenv('WITTY_RENDERER', prev, true)
+				}
+			}
+
+			_ = negotiate_opengl_context(p_get_proc_addr) or { return }
+			defer {
+				opengl.unload()
+			}
+
+			mut library := font.Library.init()!
+			defer { library.deinit() }
+			mut collection := font.Collection.init()
+			collection.load_options = font.LoadOptions{
+				library: library
+				size:    font.DesiredSize{
+					points: 12
+					xdpi:   96
+					ydpi:   96
+				}
+			}
+			load_opts := collection.load_options or { return error('missing font load options') }
+			collection.add(font.Face.init_mem(library, font.embedded_regular, load_opts.face_options())!,
+				font.AddOptions{
+					style:           .regular
+					fallback:        false
+					size_adjustment: .none_
+				})!
+			mut grid := font.SharedGrid.init(font.CodepointResolver{
+				collection: collection
+			})!
+			defer { grid.deinit() }
+
+			mut term := terminal.Terminal.init(terminal.Options{ cols: 4, rows: 2 })!
+			defer { term.deinit() }
+			term.colors.background = terminal.DynamicRGB.init(terminal.RGB{ r: 40, g: 44, b: 52 })
+			term.colors.foreground = terminal.DynamicRGB.init(terminal.RGB{ r: 220, g: 224, b: 232 })
+			term.modes.set(.cursor_visible, false)
+			state := RenderState{
+				mutex:     sync.new_mutex()
+				terminal_: &term
+			}
+			defer { state.mutex.destroy() }
+
+			mut cfg_witty := configpkg.Config.default_config()
+			cfg_witty.alpha_blending = .linear_corrected
+			cfg_witty.background_opacity = 1.0
+			derived := DerivedConfig.init(&cfg_witty)!
+			mut render := Renderer.init(RendererOpts{
+				config:    derived
+				font_grid: &grid
+				size:      Size{
+					screen: ScreenSize{ width: 32, height: 24 }
+					cell:   CellSize{ width: 8, height: 12 }
+				}
+			})!
+			defer { render.deinit() }
+			assert !render.is_software()
+			render.api.texture_output = true
+			opengl.viewport(0, 0, 32, 24)!
+
+			// Simulate dirty GL state left behind by Sokol/gg UI passes before draw_frame:
+			// alpha write disabled (glColorMask RGB only), GL_FRAMEBUFFER_SRGB disabled,
+			// and a restrictive scissor box.
+			opengl.color_mask(true, true, true, false)
+			$if linux && !renderer_metal ? && !vinix ? && !renderer_software ? {
+				C.glScissor(0, 0, 1, 1)
+			}
+			opengl.enable(gl_scissor_test_cap)!
+			opengl.disable(opengl.gl_framebuffer_srgb)!
+
+			render.update_frame(&state, false)!
+			render.draw_frame(true)!
+			shot := render.screenshot_frame()!
+			assert shot.width == 32 && shot.height == 24
+			assert shot.rgba.len == 32 * 24 * 4
+			assert shot.rgba[3] == 255
+			assert abs_diff_u8(shot.rgba[0], 40) <= 1
+			assert abs_diff_u8(shot.rgba[1], 44) <= 1
+			assert abs_diff_u8(shot.rgba[2], 52) <= 1
+			center := (12 * 32 + 16) * 4
+			assert shot.rgba[center + 3] == 255
+			assert abs_diff_u8(shot.rgba[center + 0], 40) <= 1
+			assert abs_diff_u8(shot.rgba[center + 1], 44) <= 1
+			assert abs_diff_u8(shot.rgba[center + 2], 52) <= 1
+
+			// Also verify .native blending mode writes exact sRGB bytes without double-gamma.
+			mut native_cfg := configpkg.Config.default_config()
+			native_cfg.alpha_blending = .native
+			native_cfg.background_opacity = 1.0
+			native_derived := DerivedConfig.init(&native_cfg)!
+			render.change_config(&native_derived)!
+			opengl.color_mask(true, true, true, false)
+			opengl.enable(opengl.gl_framebuffer_srgb)!
+			render.update_frame(&state, false)!
+			render.draw_frame(true)!
+			shot_native := render.screenshot_frame()!
+			assert shot_native.rgba[3] == 255
+			assert abs_diff_u8(shot_native.rgba[0], 40) <= 1
+			assert abs_diff_u8(shot_native.rgba[1], 44) <= 1
+			assert abs_diff_u8(shot_native.rgba[2], 52) <= 1
+		}
 	}
 }

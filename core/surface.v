@@ -1450,6 +1450,7 @@ import configpkg
 import apprt
 import datastruct
 import font
+import fontstyle
 import input
 import log
 import math
@@ -1467,6 +1468,7 @@ import ui
 import global_state
 import highlight
 import renderer as rendererpkg
+import security
 import simd
 import termio as termiopkg
 import unicode
@@ -2115,8 +2117,9 @@ pub fn (mut self Surface) init_with_options(config_original &Config, mut app App
 	// Get our configuration
 	mut derived_config := DerivedConfig.from_config(config)!
 	derived_config.command = if value := command { value.string_val().clone() } else { '' }
+	mut config_owned := false
 	defer {
-		if !init_ok {
+		if !init_ok && !config_owned {
 			derived_config.deinit()
 		}
 	}
@@ -2179,26 +2182,6 @@ pub fn (mut self Surface) init_with_options(config_original &Config, mut app App
 		}
 	}
 
-	// Create our terminal grid with the initial size
-	renderer_config := rendererpkg.DerivedConfig.init(config)!
-	self.renderer = Renderer.init(rendererpkg.RendererOpts{
-		metal_view:      rt_surface.renderer_view
-		metal_shares_gg: rt_surface.renderer_shares_gg
-		content_scale:   f64(content_scale.x)
-		font_grid:       font_grid
-		config:          renderer_config
-		size:            self.size
-		surface_mailbox: rendererpkg.SurfaceMailbox{
-			user_data: voidptr(&self)
-			push_fn:   renderer_surface_event_push
-		}
-	})!
-	defer {
-		if !init_ok {
-			self.renderer.deinit()
-		}
-	}
-
 	// The mutex used to protect our renderer state.
 	self.renderer_state = RendererState{
 		mutex: sync.new_mutex()
@@ -2209,7 +2192,7 @@ pub fn (mut self Surface) init_with_options(config_original &Config, mut app App
 		}
 	}
 
-	// Create the renderer thread
+	// Create the renderer thread state (holds &self.renderer pointer before Renderer.init).
 	self.renderer_thread = RendererThread.init(config, &self.renderer, &self.renderer_state, rendererpkg.Wakeup{
 		user_data: voidptr(&self)
 		notify_fn: surface_renderer_wakeup
@@ -2229,12 +2212,19 @@ pub fn (mut self Surface) init_with_options(config_original &Config, mut app App
 	}
 
 	self.config = derived_config
+	config_owned = true
+	defer {
+		if !init_ok {
+			self.config.deinit()
+		}
+	}
 
 	// Our conditional state is initialized to the app state. This
 	// lets us get the most likely correct color theme and so on.
 	self.config_conditional_state = app.config_conditional_state
 
-	// Start our IO implementation
+	// Start our IO implementation before Renderer.init so the shell process
+	// spawns and runs rc initialization in parallel with GL/shader setup.
 	mut env := rt_surface.default_termio_env() or {
 		// If an error occurs, we don't want to block surface startup.
 		log.warn('error getting env map for surface err=${err}')
@@ -2297,6 +2287,43 @@ pub fn (mut self Surface) init_with_options(config_original &Config, mut app App
 		}
 	}
 
+	// Start our IO thread early so shell fork/exec overlaps with Renderer.init.
+	self.io_thread.running = true
+	mut writer := unsafe { &self.io_thread.impl }
+	mut termio := unsafe { &self.io.impl }
+	self.io_os_thread = spawn writer.thread_main(mut termio)
+	defer {
+		if !init_ok {
+			self.io_thread.impl.stop.notify() or {}
+			if io_thr := self.io_os_thread {
+				io_thr.wait()
+				self.io_os_thread = none
+			}
+			self.io_thread.running = false
+			prune_aborted_surface_mailbox(self.app, &self)
+		}
+	}
+
+	// Create our terminal grid with the initial size
+	renderer_config := rendererpkg.DerivedConfig.init(config)!
+	self.renderer = Renderer.init(rendererpkg.RendererOpts{
+		metal_view:      rt_surface.renderer_view
+		metal_shares_gg: rt_surface.renderer_shares_gg
+		content_scale:   f64(content_scale.x)
+		font_grid:       font_grid
+		config:          renderer_config
+		size:            self.size
+		surface_mailbox: rendererpkg.SurfaceMailbox{
+			user_data: voidptr(&self)
+			push_fn:   renderer_surface_event_push
+		}
+	})!
+	defer {
+		if !init_ok {
+			self.renderer.deinit()
+		}
+	}
+
 	// Report initial cell size on surface creation
 	self.rt_app.perform_action(
 		apprt.Target(apprt.SurfaceTarget{ surface: voidptr(&self) }),
@@ -2324,12 +2351,6 @@ pub fn (mut self Surface) init_with_options(config_original &Config, mut app App
 	mut render_thread := unsafe { &self.renderer_thread }
 	self.renderer_os_thread = spawn render_thread.thread_main()
 
-	// Start our IO thread
-	self.io_thread.running = true
-	mut writer := unsafe { &self.io_thread.impl }
-	mut termio := unsafe { &self.io.impl }
-	self.io_os_thread = spawn writer.thread_main(mut termio)
-
 	// Send the initial window size once the renderer is ready.
 	if requested := initial_size {
 		self.report_initial_window_size(requested) or {
@@ -2351,6 +2372,32 @@ pub fn (mut self Surface) init_with_options(config_original &Config, mut app App
 	// We are no longer the first surface
 	app.first = false
 	init_ok = true
+}
+
+fn app_mailbox_targets_surface(msg AppMailboxMessage, target &Surface) bool {
+	return match msg {
+		CloseMsg { voidptr(msg.surface) == voidptr(target) }
+		SurfaceMessageMsg { voidptr(msg.surface) == voidptr(target) }
+		RedrawSurfaceMsg { voidptr(msg.surface) == voidptr(target) }
+		else { false }
+	}
+}
+
+fn prune_aborted_surface_mailbox(app_ptr &App, target &Surface) {
+	if isnil(app_ptr) || isnil(app_ptr.mailbox) {
+		return
+	}
+	mut app := unsafe { app_ptr }
+	mut kept := []AppMailboxMessage{}
+	for {
+		msg := app.mailbox.pop() or { break }
+		if !app_mailbox_targets_surface(msg, target) {
+			kept << msg
+		}
+	}
+	for msg in kept {
+		_ = app.mailbox.push(msg, datastruct.blocking_queue_instant)
+	}
 }
 
 fn surface_command(config &Config, first bool) ?configpkg.Command {
@@ -2806,6 +2853,20 @@ pub fn (mut self Surface) update_config(config &Config) ! {
 
 	derived := DerivedConfig.from_config(&resolved)!
 	termio_config := termiopkg.DerivedConfig.init(&resolved)!
+	prev_original_font_size := self.config.original_font_size
+	font_size := if self.font_size_adjusted && derived.original_font_size == prev_original_font_size {
+		self.font_size
+	} else {
+		if derived.original_font_size != prev_original_font_size {
+			self.font_size_adjusted = false
+		}
+		mut s := self.font_size
+		s.points = derived.original_font_size
+		s
+	}
+	font_changed := self.font_grid == unsafe { nil }
+		|| !derived_font_config_equal(&self.config.font, &derived.font)
+		|| !desired_font_size_equal(self.font_size, font_size)
 	self.config.deinit()
 	self.config = derived
 
@@ -2822,15 +2883,10 @@ pub fn (mut self Surface) update_config(config &Config) ! {
 		log.warn('failed to deactivate key tables err=${err}')
 	}
 
-	// Update font size (preserving manual adjustments)
-	font_size := if self.font_size_adjusted {
-		self.font_size
-	} else {
-		mut s := self.font_size
-		s.points = self.config.original_font_size
-		s
+	// Update font grid only when font configuration or effective font size changed.
+	if font_changed {
+		self.set_font_size(font_size)!
 	}
-	self.set_font_size(font_size)!
 
 	// Notify renderer and IO of config change
 	renderer_message := rendererpkg.RendererMessage.init_change_config(&resolved)!
@@ -2855,6 +2911,93 @@ pub fn (mut self Surface) update_config(config &Config) ! {
 		.config_change,
 		apprt.ActionValue(apprt.ConfigChange{ config: &resolved }),
 	)!
+}
+
+fn desired_font_size_equal(a DesiredSize, b DesiredSize) bool {
+	return a.points == b.points && a.xdpi == b.xdpi && a.ydpi == b.ydpi
+}
+
+fn metrics_modifier_opt_equal(a ?font.MetricsModifier, b ?font.MetricsModifier) bool {
+	av := a or { return b == none }
+	bv := b or { return false }
+	return match av {
+		font.MetricsModifierPercent {
+			bv is font.MetricsModifierPercent && av.value == (bv as font.MetricsModifierPercent).value
+		}
+		font.MetricsModifierAbsolute {
+			bv is font.MetricsModifierAbsolute && av.value == (bv as font.MetricsModifierAbsolute).value
+		}
+	}
+}
+
+fn font_style_equal(a fontstyle.FontStyle, b fontstyle.FontStyle) bool {
+	if a.tag() != b.tag() {
+		return false
+	}
+	return (a.name_value() or { '' }) == (b.name_value() or { '' })
+}
+
+fn font_variations_equal(a []font.Variation, b []font.Variation) bool {
+	if a.len != b.len {
+		return false
+	}
+	for i, item in a {
+		if item.id.value != b[i].id.value || item.value != b[i].value {
+			return false
+		}
+	}
+	return true
+}
+
+fn font_descriptor_equal(a font.Descriptor, b font.Descriptor) bool {
+	return a.family == b.family && a.style == b.style && a.size == b.size
+		&& a.bold == b.bold && a.italic == b.italic && a.monospace == b.monospace
+		&& font_variations_equal(a.variations, b.variations)
+}
+
+fn codepoint_map_equal(a font.CodepointMap, b font.CodepointMap) bool {
+	if a.entries.len != b.entries.len {
+		return false
+	}
+	for i, entry in a.entries {
+		other := b.entries[i]
+		if entry.range[0] != other.range[0] || entry.range[1] != other.range[1]
+			|| !font_descriptor_equal(entry.descriptor, other.descriptor) {
+			return false
+		}
+	}
+	return true
+}
+
+fn derived_font_config_equal(a &font.DerivedConfig, b &font.DerivedConfig) bool {
+	return a.font_family == b.font_family
+		&& a.font_family_bold == b.font_family_bold
+		&& a.font_family_italic == b.font_family_italic
+		&& a.font_family_bold_italic == b.font_family_bold_italic
+		&& font_style_equal(a.font_style, b.font_style)
+		&& font_style_equal(a.font_style_bold, b.font_style_bold)
+		&& font_style_equal(a.font_style_italic, b.font_style_italic)
+		&& font_style_equal(a.font_style_bold_italic, b.font_style_bold_italic)
+		&& font_variations_equal(a.font_variation, b.font_variation)
+		&& font_variations_equal(a.font_variation_bold, b.font_variation_bold)
+		&& font_variations_equal(a.font_variation_italic, b.font_variation_italic)
+		&& font_variations_equal(a.font_variation_bold_italic, b.font_variation_bold_italic)
+		&& codepoint_map_equal(a.font_codepoint_map, b.font_codepoint_map)
+		&& a.font_synthetic_style == b.font_synthetic_style
+		&& metrics_modifier_opt_equal(a.adjust_cell_width, b.adjust_cell_width)
+		&& metrics_modifier_opt_equal(a.adjust_cell_height, b.adjust_cell_height)
+		&& metrics_modifier_opt_equal(a.adjust_font_baseline, b.adjust_font_baseline)
+		&& metrics_modifier_opt_equal(a.adjust_underline_position, b.adjust_underline_position)
+		&& metrics_modifier_opt_equal(a.adjust_underline_thickness, b.adjust_underline_thickness)
+		&& metrics_modifier_opt_equal(a.adjust_strikethrough_position, b.adjust_strikethrough_position)
+		&& metrics_modifier_opt_equal(a.adjust_strikethrough_thickness, b.adjust_strikethrough_thickness)
+		&& metrics_modifier_opt_equal(a.adjust_overline_position, b.adjust_overline_position)
+		&& metrics_modifier_opt_equal(a.adjust_overline_thickness, b.adjust_overline_thickness)
+		&& metrics_modifier_opt_equal(a.adjust_cursor_thickness, b.adjust_cursor_thickness)
+		&& metrics_modifier_opt_equal(a.adjust_cursor_height, b.adjust_cursor_height)
+		&& metrics_modifier_opt_equal(a.adjust_box_thickness, b.adjust_box_thickness)
+		&& metrics_modifier_opt_equal(a.adjust_icon_height, b.adjust_icon_height)
+		&& a.freetype_load_flags == b.freetype_load_flags
 }
 
 // has_selection returns true if the terminal has a selection.
@@ -2966,6 +3109,9 @@ pub fn (mut self Surface) set_font_size(size DesiredSize) ! {
 		set:     &self.app.font_grid_set
 		old_key: self.font_grid_key
 		new_key: font_grid_key
+	}), datastruct.blocking_queue_forever)
+	_ = self.renderer_thread.mailbox.push(rendererpkg.RendererMessage(rendererpkg.ResizeMessage{
+		size: self.size
 	}), datastruct.blocking_queue_forever)
 
 	// Once we've sent the key we can replace our key
@@ -5962,9 +6108,10 @@ fn (mut self Surface) process_links(pos apprt.CursorPos) !bool {
 				sel:  link.selection
 				trim: false
 			})!
-			// Try resolving as local path first.
+			// Try resolving as local path first, routing through file:// validation.
 			if resolved := self.resolve_path_for_opening(url) {
-				self.open_url(apprt.OpenUrl{ kind: .unknown, url: resolved })!
+				canon := security.canonicalize_path(resolved)!
+				self.open_url(apprt.OpenUrl{ kind: .unknown, url: 'file://${canon}' })!
 			} else {
 				self.open_url(apprt.OpenUrl{ kind: .unknown, url: url })!
 			}
@@ -5982,14 +6129,41 @@ fn (mut self Surface) process_links(pos apprt.CursorPos) !bool {
 }
 
 fn (mut self Surface) open_url(action apprt.OpenUrl) ! {
+	mut safe_action := action
+	if action.kind in [.text, .html] && os.is_abs_path(action.url) && !action.url.starts_with('//') {
+		safe_action = apprt.OpenUrl{
+			kind: action.kind
+			url:  security.canonicalize_path(action.url)!
+		}
+	} else {
+		_ = security.validate_open_uri(action.url, security.UriValidationConfig{
+			allow_file_scheme:     true
+			file_scheme_confirmed: false
+		}) or {
+			if err.msg() == 'file URI requires explicit user confirmation'
+				&& !isnil(self.rt_app) && !isnil(self.rt_app.action_fn) {
+				handled := self.rt_app.perform_action(
+					apprt.Target(apprt.SurfaceTarget{ surface: voidptr(&self) }),
+					.open_url,
+					apprt.ActionValue(action),
+				)!
+				if !handled {
+					return err
+				}
+				return
+			}
+			return err
+		}
+		safe_action = action
+	}
 	handled := self.rt_app.perform_action(
 		apprt.Target(apprt.SurfaceTarget{ surface: voidptr(&self) }),
 		.open_url,
-		apprt.ActionValue(action),
+		apprt.ActionValue(safe_action),
 	)!
 	if !handled {
 		log.warn('apprt did not handle open URL action, falling back to default opener')
-		internal_os.open(action.kind, action.url)!
+		internal_os.open(safe_action.kind, safe_action.url.trim_space())!
 	}
 }
 

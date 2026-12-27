@@ -73,6 +73,7 @@ pub mut:
 	sentry bool
 	simd bool
 	i18n bool
+	wayland bool
 	wasm_shared bool = true
 	entrypoint Entrypoint
 	version string
@@ -144,7 +145,7 @@ pub fn init_config(root string, args []string) !Config {
 	}
 	for key, _ in options {
 		if key !in ['optimize', 'target', 'xcframework-target', 'font-backend', 'app-runtime', 'renderer',
-			'flatpak', 'snap', 'sentry', 'simd', 'i18n', 'version-string',
+			'flatpak', 'snap', 'sentry', 'simd', 'i18n', 'wayland', 'version-string',
 			'patch-rpath', 'pie', 'strip', 'emit-exe', 'emit-test-exe', 'emit-unicode-table-gen',
 			'emit-bench', 'emit-helpgen', 'emit-docs', 'emit-terminfo', 'emit-termcap', 'emit-themes',
 			'emit-webdata', 'emit-xcframework', 'emit-macos-app', 'wasm-shared'] {
@@ -153,8 +154,8 @@ pub fn init_config(root string, args []string) !Config {
 	}
 	mut target := parse_target(options['target'])!
 	mode := match options['optimize'] {
-		// V's production modes embed the fonts and Unicode tables in the ELF.
-		'' { if target.os == 'vinix' { Mode.release_small } else { Mode.debug } }
+		// V's production modes embed the fonts and Unicode tables in the binary.
+		'' { if target.os == 'vinix' || target.wasm() { Mode.release_small } else { Mode.debug } }
 		'Debug' { Mode.debug }
 		'ReleaseSafe' { Mode.release_safe }
 		'ReleaseFast' { Mode.release_fast }
@@ -173,11 +174,13 @@ pub fn init_config(root string, args []string) !Config {
 	}
 	default_renderer := if target.os == 'vinix' { 'software' } else if target.arch == 'wasm32' { 'webgl' } else if target.darwin() { 'metal' } else { 'opengl' }
 	renderer := options['renderer'] or { default_renderer }
-	if renderer !in ['metal', 'opengl', 'webgl'] && !(renderer == 'software' && target.os == 'vinix') {
+	if renderer !in ['metal', 'opengl', 'webgl', 'software']
+		|| (renderer == 'software' && !desktop) {
 		return error('invalid renderer')
 	}
-	if (runtime == 'ui' || target.os == 'vinix') && renderer != default_renderer {
-		return error('UI on ${target.os} requires the ${default_renderer} renderer')
+	if (runtime == 'ui' || target.os == 'vinix')
+		&& !(renderer == default_renderer || (desktop && renderer == 'software')) {
+		return error('UI on ${target.os} requires the ${default_renderer} or software renderer')
 	}
 	font_backend := options['font-backend'] or { if target.arch == 'wasm32' { 'web_canvas' } else if target.darwin() { 'coretext' } else { 'fontconfig_freetype' } }
 	if font_backend !in ['freetype', 'fontconfig_freetype', 'coretext', 'coretext_freetype',
@@ -193,7 +196,10 @@ pub fn init_config(root string, args []string) !Config {
 	if emit_macos_app && runtime != 'ui' {
 		return error('the macOS app requires the UI runtime')
 	}
-	version := options['version-string'] or { detect_version(root, '1.3.0')! }
+	version := options['version-string'] or {
+		base := read_version_file(root)!
+		detect_version(root, base)!
+	}
 	semver.from(version)!
 	xc_target := options['xcframework-target'] or { 'universal' }
 	if xc_target !in ['native', 'universal'] { return error('invalid xcframework-target') }
@@ -216,16 +222,29 @@ pub fn init_config(root string, args []string) !Config {
 	for lib in ['freetype', 'harfbuzz', 'fontconfig', 'libxml2', 'libpng', 'zlib', 'oniguruma'] {
 		if lib !in system_libraries { system_libraries[lib] = !target.darwin() && system_package }
 	}
-	for lib in ['glslang', 'spirv-cross', 'simdutf', 'highway'] {
+	for lib in ['glslang', 'spirv-cross', 'simdutf', 'highway', 'libintl'] {
 		if lib !in system_libraries { system_libraries[lib] = false }
 	}
 	flatpak := option_bool(options, 'flatpak', false)!
 	if target.os == 'vinix' && flatpak { return error('Flatpak is unavailable on Vinix') }
+	wayland_opt := options['wayland'] or { 'auto' }
+	if wayland_opt !in ['auto', 'true', '1', 'false', '0'] {
+		return error('invalid wayland=${wayland_opt} (expected auto, true, or false)')
+	}
+	if wayland_opt in ['true', '1'] && target.os != 'linux' {
+		return error('wayland is only supported on Linux')
+	}
+	wayland := match wayland_opt {
+		'true', '1' { true }
+		'false', '0' { false }
+		else { target.os == 'linux' && runtime == 'ui' && renderer != 'software' && sokol_wayland_x11_fallback_supported(compiler) }
+	}
 	return Config{
 		root: os.abs_path(root), prefix: prefix, compiler: compiler, target: target, mode: mode,
 		xcframework_target: xc_target, app_runtime: runtime, renderer: renderer, font_backend: font_backend,
-		sentry: option_bool(options, 'sentry', target.darwin())!, simd: option_bool(options, 'simd', !target.wasm())!,
+		sentry: option_bool(options, 'sentry', false)!, simd: option_bool(options, 'simd', !target.wasm())!,
 		i18n: option_bool(options, 'i18n', target.darwin() || (target.os in ['linux', 'freebsd'] && target.abi == 'gnu'))!,
+		wayland: wayland,
 		wasm_shared: option_bool(options, 'wasm-shared', true)!, version: version,
 		pie: option_bool(options, 'pie', system_package)!, strip: option_bool(options, 'strip', mode in [.release_fast, .release_small])!,
 		patch_rpath: patch_rpath, flatpak: flatpak, snap: option_bool(options, 'snap', false)!,
@@ -262,7 +281,7 @@ const linux_system_library_packages = {
 
 // system_library_available reports whether pkg-config finds every package of lib. Ubuntu
 // ships glslang's default resource limits library without its pkg-config file.
-fn system_library_available(root string, lib string, packages []string) bool {
+fn system_library_available(root string, _ string, packages []string) bool {
 	for package in packages {
 		if pkg_config_exists(root, package) {
 			continue
@@ -285,6 +304,15 @@ fn pkg_config_exists(root string, package string) bool {
 	return result.exit_code == 0
 }
 
+pub fn sokol_wayland_x11_fallback_supported(compiler string) bool {
+	if compiler == '' { return false }
+	resolved := resolve_executable(compiler) or { return false }
+	wl_file := os.join_path(os.dir(resolved), 'vlib', 'sokol', 'sapp', 'sapp_wayland_linux.v')
+	if !os.is_file(wl_file) { return false }
+	text := os.read_file(wl_file) or { return false }
+	return text.contains('x11_run') || text.contains('x11_fallback')
+}
+
 pub fn (cfg Config) options(artifact Artifact) ![]string {
 	mut args := compile_options(cfg.root, cfg.mode, artifact, cfg.version)!
 	for name, enabled in {'flatpak': cfg.flatpak, 'snap': cfg.snap, 'sentry': cfg.sentry, 'wasm_shared': cfg.wasm_shared} {
@@ -295,6 +323,9 @@ pub fn (cfg Config) options(artifact Artifact) ![]string {
 	args << ['-d', if cfg.i18n { 'i18n' } else { 'no_i18n' }]
 	args << ['-d', 'font_backend_${cfg.font_backend}', '-d', 'renderer_${cfg.renderer}',
 		'-d', 'app_runtime_${cfg.app_runtime}', '-d', 'exe_entrypoint_${cfg.entrypoint}']
+	if cfg.target.os == 'linux' && artifact == .exe && cfg.app_runtime == 'ui' && cfg.renderer != 'software' {
+		args << linux_wayland_options(cfg.wayland)
+	}
 	if cfg.pie && artifact == .exe { args << ['-cflags', '-fPIE', '-ldflags', '-pie'] }
 	if cfg.steps == ['fastc'] { return args }
 	if cfg.strip { args << ['-cflags', '-fomit-frame-pointer', '-cflags', '-fno-unwind-tables'] }

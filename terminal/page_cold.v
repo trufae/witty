@@ -1,0 +1,972 @@
+module terminal
+
+import lib_allocator
+
+// Tiered cold scrollback compression and LRU warm-page cache.
+//
+// Cold scrollback pages store lossless, compact row/cell streams compressed
+// with a pointer-based LZ4-style hash compressor into single C-heap blocks
+// (zero Boehm GC pressure). Pages are warmed on demand into a bounded LRU
+// buffer pool so deep scrollback (up to 10M+ lines) stays within tight
+// per-line memory budgets while preserving full Page/Pin/PageIterator semantics.
+
+#include "@VMODROOT/terminal/page_cold_fast.h"
+
+fn C.witty_cold_pack_rows_batch(base &u8, rows_offset u32, start_y u16, size_rows u16, size_cols u16, dst &u8, dst_pos u32, out_next_y &u16) u32
+fn C.witty_cold_unpack_rows_batch(src &u8, src_len u32, io_pos &u32, base &u8, rows_offset u32, io_y &u16, size_rows u16, has_styles int, style_remap &u16, style_remap_len u32, out_x &u16, out_trimmed &u16) int
+fn C.witty_lz4_compress_fast(src &u8, src_len u32, dst &u8, dst_cap u32, hash_buf &u32) u32
+fn C.witty_lz4_decompress_fast(src &u8, src_len u32, dst &u8, raw_len u32) u32
+
+const hot_pages_limit = 6
+const cold_warm_cache_cap = 4
+const cold_lz_hash_size = 8192
+const cold_initial_scratch_cap = 524288
+
+pub struct ColdPageData {
+pub mut:
+	blob         &u8 = unsafe { nil }
+	blob_len     uint
+	raw_len      uint
+	compressed   bool
+	clamped_cols u16
+	capacity     PageCapacity
+	dirty        bool
+}
+
+@[heap; nocopy]
+pub struct ColdWarmCache {
+pub mut:
+	page_alloc       lib_allocator.Allocator
+	slots            [4]&PageNode
+	lru              [4]u64
+	rows_pool        [4][]RowData
+	warm_bufs        [4]&u8
+	warm_buf_count   int
+	pinned_node      voidptr = unsafe { nil }
+	cold_bytes_delta i64
+	tick             u64
+	scratch_ptr      &u8  = unsafe { nil }
+	scratch_cap      uint
+	decomp_ptr       &u8  = unsafe { nil }
+	decomp_cap       uint
+	lz_hash_ptr      &u32 = unsafe { nil }
+	grapheme_tmp     []u32
+	style_remap      []u16
+	hl_remap         []u16
+}
+
+struct ArchiveHotResult {
+pub mut:
+	recycled ?&u8
+	rows     []RowData
+}
+
+fn ColdWarmCache.init(page_alloc lib_allocator.Allocator) &ColdWarmCache {
+	scratch_ptr := unsafe { &u8(malloc(cold_initial_scratch_cap)) }
+	decomp_ptr := unsafe { &u8(malloc(cold_initial_scratch_cap)) }
+	lz_hash_ptr := unsafe { &u32(malloc(cold_lz_hash_size * int(sizeof(u32)))) }
+	if isnil(scratch_ptr) || isnil(decomp_ptr) || isnil(lz_hash_ptr) {
+		panic('cold warm cache failed to allocate persistent C scratch buffers')
+	}
+	return &ColdWarmCache{
+		page_alloc:   page_alloc
+		scratch_ptr:  scratch_ptr
+		scratch_cap:  cold_initial_scratch_cap
+		decomp_ptr:   decomp_ptr
+		decomp_cap:   cold_initial_scratch_cap
+		lz_hash_ptr:  lz_hash_ptr
+		grapheme_tmp: []u32{cap: 16}
+		style_remap:  []u16{len: 256}
+		hl_remap:     []u16{len: 256}
+	}
+}
+
+fn (mut self ColdWarmCache) ensure_scratch_cap(needed uint) {
+	if needed <= self.scratch_cap {
+		return
+	}
+	mut new_cap := self.scratch_cap
+	if new_cap == 0 {
+		new_cap = cold_initial_scratch_cap
+	}
+	for new_cap < needed {
+		new_cap *= 2
+	}
+	new_ptr := unsafe { &u8(realloc(self.scratch_ptr, new_cap)) }
+	if isnil(new_ptr) {
+		panic('cold warm cache failed to grow scratch buffer to ${new_cap} bytes')
+	}
+	self.scratch_ptr = new_ptr
+	self.scratch_cap = new_cap
+}
+
+fn (mut self ColdWarmCache) ensure_decomp_cap(needed uint) {
+	if needed <= self.decomp_cap {
+		return
+	}
+	mut new_cap := self.decomp_cap
+	if new_cap == 0 {
+		new_cap = cold_initial_scratch_cap
+	}
+	for new_cap < needed {
+		new_cap *= 2
+	}
+	new_ptr := unsafe { &u8(realloc(self.decomp_ptr, new_cap)) }
+	if isnil(new_ptr) {
+		panic('cold warm cache failed to grow decomp buffer to ${new_cap} bytes')
+	}
+	self.decomp_ptr = new_ptr
+	self.decomp_cap = new_cap
+}
+
+fn (mut self ColdWarmCache) alloc_warm_buffer(need_len uint, pooled bool) &u8 {
+	if pooled && self.warm_buf_count > 0 {
+		self.warm_buf_count--
+		buf := self.warm_bufs[self.warm_buf_count]
+		self.warm_bufs[self.warm_buf_count] = unsafe { nil }
+		return buf
+	}
+	buf := self.page_alloc.alloc_bytes(need_len, page_pool_alignment_log(), 0)
+	if isnil(buf) {
+		panic('cold warm cache failed to allocate warm page buffer (${need_len} bytes)')
+	}
+	return buf
+}
+
+fn (mut self ColdWarmCache) free_or_cache_warm_buffer(buf &u8, mem_len uint) {
+	if isnil(buf) {
+		return
+	}
+	if mem_len == standard_page_size() && self.warm_buf_count < cold_warm_cache_cap {
+		self.warm_bufs[self.warm_buf_count] = unsafe { buf }
+		self.warm_buf_count++
+		return
+	}
+	self.page_alloc.free_bytes(buf, mem_len, page_pool_alignment_log(), 0)
+}
+
+fn (mut self ColdWarmCache) deinit() {
+	for i in 0 .. cold_warm_cache_cap {
+		node := self.slots[i]
+		if !isnil(node) {
+			self.release_slot(i)
+		}
+		self.slots[i] = unsafe { nil }
+		self.lru[i] = 0
+		self.rows_pool[i] = []
+	}
+	for i in 0 .. self.warm_buf_count {
+		buf := self.warm_bufs[i]
+		if !isnil(buf) {
+			self.page_alloc.free_bytes(buf, standard_page_size(), page_pool_alignment_log(), 0)
+			self.warm_bufs[i] = unsafe { nil }
+		}
+	}
+	self.warm_buf_count = 0
+	self.pinned_node = unsafe { nil }
+	self.cold_bytes_delta = 0
+	if !isnil(self.scratch_ptr) {
+		unsafe { free(self.scratch_ptr) }
+		self.scratch_ptr = unsafe { nil }
+		self.scratch_cap = 0
+	}
+	if !isnil(self.decomp_ptr) {
+		unsafe { free(self.decomp_ptr) }
+		self.decomp_ptr = unsafe { nil }
+		self.decomp_cap = 0
+	}
+	if !isnil(self.lz_hash_ptr) {
+		unsafe { free(self.lz_hash_ptr) }
+		self.lz_hash_ptr = unsafe { nil }
+	}
+	self.grapheme_tmp = []
+	self.style_remap = []
+	self.hl_remap = []
+}
+
+fn (mut self ColdWarmCache) release_slot(idx int) {
+	mut node := self.slots[idx]
+	if isnil(node) {
+		return
+	}
+	if node.warm_dirty && !isnil(node.cold) {
+		self.recompress_node(mut node)
+	}
+	self.detach_page_memory(mut node, idx)
+	self.slots[idx] = unsafe { nil }
+	self.lru[idx] = 0
+}
+
+fn (mut self ColdWarmCache) detach_page_memory(mut node PageNode, slot_idx int) {
+	if !isnil(node.data.memory.data) {
+		if slot_idx >= 0 && slot_idx < cold_warm_cache_cap {
+			self.rows_pool[slot_idx] = node.data.rows
+		}
+		self.free_or_cache_warm_buffer(node.data.memory.data, uint(node.data.memory.len))
+	}
+	node.data.memory = []
+	node.data.rows = []
+	node.data.styles = StyleSet{}
+	node.data.grapheme_map = PageOffsetMap[GraphemeAllocation]{}
+	node.data.hyperlink_map = PageOffsetMap[u16]{}
+	node.warm_dirty = false
+}
+
+fn (mut self ColdWarmCache) release_node(node &PageNode) {
+	for i in 0 .. cold_warm_cache_cap {
+		if voidptr(self.slots[i]) == voidptr(node) {
+			mut n := unsafe { node }
+			self.detach_page_memory(mut n, i)
+			self.slots[i] = unsafe { nil }
+			self.lru[i] = 0
+			return
+		}
+	}
+}
+
+@[inline]
+fn free_cold_data(mut node PageNode) uint {
+	if isnil(node.cold) {
+		return 0
+	}
+	cold := node.cold
+	freed := cold.blob_len
+	unsafe { free(cold) }
+	node.cold = unsafe { nil }
+	return freed
+}
+
+fn (mut self ColdWarmCache) recompress_node(mut node PageNode) {
+	if isnil(node.cold) || node.data.rows.len == 0 {
+		node.warm_dirty = false
+		return
+	}
+	old_cold := node.cold
+	old_len := old_cold.blob_len
+	new_cold := self.compress_page(&node.data, node.data.size.cols) or {
+		node.warm_dirty = false
+		return
+	}
+	unsafe { free(old_cold) }
+	node.cold = new_cold
+	self.cold_bytes_delta += i64(new_cold.blob_len) - i64(old_len)
+	node.warm_dirty = false
+}
+
+fn (mut self ColdWarmCache) pick_slot() int {
+	for i in 0 .. cold_warm_cache_cap {
+		if isnil(self.slots[i]) {
+			return i
+		}
+	}
+	mut best := -1
+	mut best_lru := ~u64(0)
+	vp_node := self.pinned_node
+	for i in 0 .. cold_warm_cache_cap {
+		if !isnil(vp_node) && voidptr(self.slots[i]) == vp_node {
+			continue
+		}
+		if self.lru[i] < best_lru {
+			best_lru = self.lru[i]
+			best = i
+		}
+	}
+	if best < 0 {
+		best = 0
+	}
+	return best
+}
+
+fn (mut self ColdWarmCache) warm_node(mut node PageNode) {
+	if isnil(node.cold) || node.data.rows.len > 0 {
+		// Bump LRU if already cached.
+		for i in 0 .. cold_warm_cache_cap {
+			if voidptr(self.slots[i]) == voidptr(&node) {
+				self.tick++
+				self.lru[i] = self.tick
+				break
+			}
+		}
+		return
+	}
+
+	target_cols := node.data.size.cols
+	slot := self.pick_slot()
+	mut reused_buf := &u8(unsafe { nil })
+	mut reused_len := uint(0)
+	mut reused_rows := self.rows_pool[slot]
+	self.rows_pool[slot] = []
+
+	layout := Page.layout(node.cold.capacity)
+	pooled := layout.total_size <= standard_page_size()
+	need_len := if pooled { standard_page_size() } else { layout.total_size }
+
+	if !isnil(self.slots[slot]) {
+		mut victim := self.slots[slot]
+		if victim.warm_dirty && !isnil(victim.cold) {
+			self.recompress_node(mut victim)
+		}
+		if !isnil(victim.data.memory.data) && uint(victim.data.memory.len) == need_len {
+			reused_buf = victim.data.memory.data
+			reused_len = uint(victim.data.memory.len)
+			reused_rows = victim.data.rows
+			victim.data.memory = []
+			victim.data.rows = []
+			victim.data.styles = StyleSet{}
+			victim.data.grapheme_map = PageOffsetMap[GraphemeAllocation]{}
+			victim.data.hyperlink_map = PageOffsetMap[u16]{}
+			victim.warm_dirty = false
+		} else {
+			self.detach_page_memory(mut victim, slot)
+			reused_rows = self.rows_pool[slot]
+			self.rows_pool[slot] = []
+		}
+		self.slots[slot] = unsafe { nil }
+	}
+
+	if isnil(reused_buf) {
+		reused_buf = self.alloc_warm_buffer(need_len, pooled)
+		reused_len = need_len
+	}
+	unsafe { vmemset(reused_buf, 0, int(reused_len)) }
+
+	buf := OffsetBuf.init(reused_buf)
+	mut page := Page.init_buf_with_rows(buf, layout, mut reused_rows)
+	page.memory = lib_allocator.borrowed_array[u8](reused_buf, int(reused_len), int(reused_len))
+	self.decompress_into_page(node.cold, target_cols, mut page)
+	node.data = page
+	node.warm_dirty = false
+	self.slots[slot] = unsafe { &node }
+	self.tick++
+	self.lru[slot] = self.tick
+}
+
+// Archive a hot page into ColdPageData, returning its freed backing buffer
+// (when standard-sized) and recycled []RowData view so the caller can reuse
+// both immediately with zero Boehm-GC allocation.
+fn (mut self ColdWarmCache) archive_hot_node(mut node PageNode) ?ArchiveHotResult {
+	if !isnil(node.cold) || node.data.rows.len == 0 {
+		return none
+	}
+	cold := self.compress_page(&node.data, node.data.size.cols) or { return none }
+	node.cold = cold
+	node.warm_dirty = false
+
+	old_mem := node.data.memory
+	mut recycled := ?&u8(none)
+	if !isnil(old_mem.data) {
+		if uint(old_mem.len) <= standard_page_size() {
+			recycled = old_mem.data
+		} else {
+			self.page_alloc.free_bytes(old_mem.data, uint(old_mem.len),
+				page_pool_alignment_log(), 0)
+		}
+	}
+
+	recycled_rows := node.data.rows
+	node.data.memory = []
+	node.data.rows = []
+	node.data.styles = StyleSet{}
+	node.data.grapheme_map = PageOffsetMap[GraphemeAllocation]{}
+	node.data.hyperlink_map = PageOffsetMap[u16]{}
+	return ArchiveHotResult{
+		recycled: recycled
+		rows:     recycled_rows
+	}
+}
+
+// ============================================================
+// Stage 1: Compact Row + Page Table Codec (C-accelerated)
+// ============================================================
+
+@[inline]
+fn cold_get_u16(data []u8, pos int) u16 {
+	return u16(data[pos]) | (u16(data[pos + 1]) << 8)
+}
+
+@[inline]
+fn cold_get_u32(data []u8, pos int) u32 {
+	return u32(data[pos]) | (u32(data[pos + 1]) << 8) | (u32(data[pos + 2]) << 16) | (u32(data[pos + 3]) << 24)
+}
+
+@[inline]
+fn cold_get_u64(data []u8, pos int) u64 {
+	return u64(data[pos]) | (u64(data[pos + 1]) << 8) | (u64(data[pos + 2]) << 16) | (u64(data[pos + 3]) << 24) | (u64(data[pos + 4]) << 32) | (u64(data[pos + 5]) << 40) | (u64(data[pos + 6]) << 48) | (u64(data[pos + 7]) << 56)
+}
+
+@[inline]
+fn cold_cell_u64(cell &CellData) u64 {
+	return unsafe { *(&u64(cell)) }
+}
+
+@[inline]
+fn cold_is_plain_ascii(cell &CellData) bool {
+	return cell.content_tag == .codepoint && cell.codepoint < 128 && cell.style_id == 0
+		&& cell.wide == .narrow && !cell.is_protected && !cell.has_hyperlink
+		&& cell.semantic_content == .output
+}
+
+@[inline]
+fn cold_pack_row_flags(h &PageRowHeader) u16 {
+	mut v := u16(0)
+	if h.wrap { v |= 1 << 0 }
+	if h.wrap_continuation { v |= 1 << 1 }
+	if h.grapheme { v |= 1 << 2 }
+	if h.styled { v |= 1 << 3 }
+	if h.hyperlink { v |= 1 << 4 }
+	v |= (u16(h.semantic_prompt) & 0x3) << 5
+	if h.kitty_virtual_placeholder { v |= 1 << 7 }
+	if h.dirty { v |= 1 << 8 }
+	return v
+}
+
+@[inline]
+fn (mut self ColdWarmCache) buf_write_u8(pos uint, v u8) uint {
+	self.ensure_scratch_cap(pos + 1)
+	unsafe { self.scratch_ptr[pos] = v }
+	return pos + 1
+}
+
+@[inline]
+fn (mut self ColdWarmCache) buf_write_u16(pos uint, v u16) uint {
+	self.ensure_scratch_cap(pos + 2)
+	unsafe {
+		self.scratch_ptr[pos] = u8(v)
+		self.scratch_ptr[pos + 1] = u8(v >> 8)
+	}
+	return pos + 2
+}
+
+@[inline]
+fn (mut self ColdWarmCache) buf_write_u32(pos uint, v u32) uint {
+	self.ensure_scratch_cap(pos + 4)
+	unsafe {
+		self.scratch_ptr[pos] = u8(v)
+		self.scratch_ptr[pos + 1] = u8(v >> 8)
+		self.scratch_ptr[pos + 2] = u8(v >> 16)
+		self.scratch_ptr[pos + 3] = u8(v >> 24)
+	}
+	return pos + 4
+}
+
+@[inline]
+fn (mut self ColdWarmCache) buf_write_u64(pos uint, v u64) uint {
+	self.ensure_scratch_cap(pos + 8)
+	unsafe {
+		vmemcpy(&self.scratch_ptr[pos], &v, 8)
+	}
+	return pos + 8
+}
+
+@[inline]
+fn (mut self ColdWarmCache) buf_write_bytes(pos uint, bytes []u8) uint {
+	if bytes.len == 0 {
+		return pos
+	}
+	self.ensure_scratch_cap(pos + uint(bytes.len))
+	unsafe {
+		vmemcpy(&self.scratch_ptr[pos], bytes.data, bytes.len)
+	}
+	return pos + uint(bytes.len)
+}
+
+fn (mut self ColdWarmCache) buf_write_style_color(pos uint, c StoredStyleColor) uint {
+	mut p := self.buf_write_u8(pos, c.tag)
+	if c.tag != 0 {
+		p = self.buf_write_u32(p, c.payload)
+	}
+	return p
+}
+
+fn cold_get_style_color(data []u8, pos &int) StyleColor {
+	tag := data[unsafe { *pos }]
+	unsafe { *pos += 1 }
+	if tag == 0 {
+		return StyleColor(StyleColorNone{})
+	}
+	payload := cold_get_u32(data, unsafe { *pos })
+	unsafe { *pos += 4 }
+	return match tag {
+		1 { StyleColor(StyleColorPalette{ index: u8(payload) }) }
+		2 {
+			StyleColor(StyleColorRgb{
+				rgb: RGB{
+					r: u8(payload)
+					g: u8(payload >> 8)
+					b: u8(payload >> 16)
+				}
+			})
+		}
+		else { StyleColor(StyleColorNone{}) }
+	}
+}
+
+fn (mut self ColdWarmCache) serialize_page(page &Page) uint {
+	has_styles := page.styles.count() > 0
+	has_hyperlinks := page.hyperlink_set.count() > 0
+	mut flags := u8(0)
+	if page.dirty { flags |= 1 << 0 }
+	if has_styles { flags |= 1 << 1 }
+	if has_hyperlinks { flags |= 1 << 2 }
+
+	// Pre-reserve worst-case simple payload so the C batch packer can stream
+	// without per-byte bounds/reallocation checks.
+	worst_rows_bytes := uint(page.size.rows) * (5 + uint(page.size.cols) * 9) + 64
+	self.ensure_scratch_cap(worst_rows_bytes)
+
+	mut pos := uint(0)
+	pos = self.buf_write_u8(pos, u8(0x57))
+	pos = self.buf_write_u8(pos, u8(0x43))
+	pos = self.buf_write_u8(pos, flags)
+	pos = self.buf_write_u16(pos, page.size.cols)
+	pos = self.buf_write_u16(pos, page.size.rows)
+
+	if has_styles {
+		count_pos := pos
+		pos = self.buf_write_u16(pos, 0)
+		mut count := u16(0)
+		for id, item in page.styles.set.items_view(page.styles.base) {
+			if id > 0 && item.meta.ref_count > 0 {
+				pos = self.buf_write_u16(pos, u16(id))
+				pos = self.buf_write_u16(pos, item.meta.ref_count)
+				pos = self.buf_write_u16(pos, item.value.flags)
+				pos = self.buf_write_style_color(pos, item.value.fg_color)
+				pos = self.buf_write_style_color(pos, item.value.bg_color)
+				pos = self.buf_write_style_color(pos, item.value.underline_color)
+				count++
+			}
+		}
+		unsafe {
+			self.scratch_ptr[count_pos] = u8(count)
+			self.scratch_ptr[count_pos + 1] = u8(count >> 8)
+		}
+	}
+
+	if has_hyperlinks {
+		count_pos := pos
+		pos = self.buf_write_u16(pos, 0)
+		mut count := u16(0)
+		for id, item in page.hyperlink_set.set.items_view(page.hyperlink_set.base) {
+			if id > 0 && item.meta.ref_count > 0 {
+				pos = self.buf_write_u16(pos, u16(id))
+				pos = self.buf_write_u16(pos, item.meta.ref_count)
+				link := item.value.hyperlink(page.hyperlink_set.base)
+				match link.id {
+					HyperlinkExplicitId {
+						pos = self.buf_write_u8(pos, u8(0))
+						pos = self.buf_write_u16(pos, u16(link.id.value.len))
+						pos = self.buf_write_bytes(pos, link.id.value.bytes())
+					}
+					HyperlinkImplicitId {
+						pos = self.buf_write_u8(pos, u8(1))
+						pos = self.buf_write_u32(pos, link.id.offset)
+					}
+				}
+				pos = self.buf_write_u16(pos, u16(link.uri.len))
+				pos = self.buf_write_bytes(pos, link.uri.bytes())
+				count++
+			}
+		}
+		unsafe {
+			self.scratch_ptr[count_pos] = u8(count)
+			self.scratch_ptr[count_pos + 1] = u8(count >> 8)
+		}
+	}
+
+	// Ensure C batch packer has full worst-case room from the current `pos`.
+	remaining_worst := uint(page.size.rows) * (5 + uint(page.size.cols) * 9) + 16
+	self.ensure_scratch_cap(pos + remaining_worst)
+
+	cols := int(page.size.cols)
+	layout := Page.layout(page.capacity)
+	mut y := u16(0)
+	for y < page.size.rows {
+		mut next_y := y
+		pos = uint(C.witty_cold_pack_rows_batch(page.memory.data, u32(layout.rows_start),
+			y, page.size.rows, page.size.cols, self.scratch_ptr, u32(pos), &next_y))
+		y = next_y
+		if y >= page.size.rows {
+			break
+		}
+
+		// Slow path for a row containing graphemes and/or hyperlinks.
+		row := page.rows[int(y)]
+		row_flags := cold_pack_row_flags(row.header)
+		mut trimmed := cols
+		for trimmed > 0 && row.cells[trimmed - 1].is_zero() {
+			trimmed--
+		}
+		if trimmed == 0 && row_flags == 0 {
+			pos = self.buf_write_u8(pos, u8(0x00))
+			y++
+			continue
+		}
+		pos = self.buf_write_u8(pos, u8(0x01))
+		pos = self.buf_write_u16(pos, row_flags)
+		pos = self.buf_write_u16(pos, u16(trimmed))
+
+		mut x := 0
+		for x < trimmed {
+			c := unsafe { &row.cells[x] }
+			raw := cold_cell_u64(c)
+			if cold_is_plain_ascii(c) {
+				mut run := 1
+				max_run := if trimmed - x < 127 { trimmed - x } else { 127 }
+				for run < max_run {
+					next_c := unsafe { &row.cells[x + run] }
+					if !cold_is_plain_ascii(next_c) {
+						break
+					}
+					run++
+				}
+				pos = self.buf_write_u8(pos, u8(run))
+				self.ensure_scratch_cap(pos + uint(run))
+				for i in 0 .. run {
+					unsafe { self.scratch_ptr[pos + uint(i)] = u8(row.cells[x + i].codepoint) }
+				}
+				pos += uint(run)
+				x += run
+				continue
+			}
+
+			if !c.has_grapheme() && !c.has_hyperlink {
+				if c.content_tag == .codepoint && c.codepoint < 0x10000 && c.style_id < 256
+					&& !c.is_protected && c.semantic_content == .output {
+					pos = self.buf_write_u8(pos, u8(0xC1))
+					pos = self.buf_write_u16(pos, u16(c.codepoint))
+					pos = self.buf_write_u8(pos, u8(c.style_id))
+					pos = self.buf_write_u8(pos, u8(c.wide))
+				} else {
+					pos = self.buf_write_u8(pos, u8(0xC0))
+					pos = self.buf_write_u64(pos, raw)
+				}
+			} else {
+				pos = self.buf_write_u8(pos, u8(0xC2))
+				pos = self.buf_write_u64(pos, raw)
+				if c.has_grapheme() {
+					cps := page.lookup_grapheme_at(uint(y), uint(x)) or { []u32{} }
+					pos = self.buf_write_u16(pos, u16(cps.len))
+					for cp in cps {
+						pos = self.buf_write_u32(pos, cp)
+					}
+				}
+				if c.has_hyperlink {
+					hl_id := page.lookup_hyperlink_at(uint(y), uint(x)) or { HyperlinkId(0) }
+					pos = self.buf_write_u16(pos, u16(hl_id))
+				}
+			}
+			x++
+		}
+		y++
+		self.ensure_scratch_cap(pos + uint(int(page.size.rows) - int(y)) * (5 + uint(cols) * 9) + 16)
+	}
+
+	return pos
+}
+
+fn (mut self ColdWarmCache) compress_page(page &Page, clamped_cols u16) !&ColdPageData {
+	raw_len := self.serialize_page(page)
+	self.ensure_decomp_cap(raw_len + 64)
+	lz_len := uint(C.witty_lz4_compress_fast(self.scratch_ptr, u32(raw_len),
+		self.decomp_ptr, u32(self.decomp_cap), self.lz_hash_ptr))
+
+	use_lz := lz_len > 0
+	payload_ptr := if use_lz { self.decomp_ptr } else { self.scratch_ptr }
+	blob_len := if use_lz { lz_len } else { raw_len }
+
+	// Single C-heap allocation for ColdPageData + compressed blob.
+	alloc_size := uint(sizeof(ColdPageData)) + if blob_len > 0 { blob_len } else { 1 }
+	raw_alloc := unsafe { malloc(alloc_size) }
+	if isnil(raw_alloc) {
+		return error('OutOfMemory')
+	}
+	blob_dst := unsafe { &u8(uint(raw_alloc) + sizeof(ColdPageData)) }
+	if blob_len > 0 {
+		unsafe { vmemcpy(blob_dst, payload_ptr, int(blob_len)) }
+	}
+
+	cold := unsafe { &ColdPageData(raw_alloc) }
+	unsafe {
+		*cold = ColdPageData{
+			blob:         blob_dst
+			blob_len:     blob_len
+			raw_len:      raw_len
+			compressed:   use_lz
+			clamped_cols: clamped_cols
+			capacity:     page.capacity
+			dirty:        page.dirty
+		}
+	}
+	return cold
+}
+
+fn (mut self ColdWarmCache) ensure_style_remap_cap(id int) {
+	if id >= self.style_remap.len {
+		old_len := self.style_remap.len
+		for _ in old_len .. id + 1 {
+			self.style_remap << u16(0)
+		}
+	}
+}
+
+fn (mut self ColdWarmCache) ensure_hl_remap_cap(id int) {
+	if id >= self.hl_remap.len {
+		old_len := self.hl_remap.len
+		for _ in old_len .. id + 1 {
+			self.hl_remap << u16(0)
+		}
+	}
+}
+
+fn (mut self ColdWarmCache) decompress_into_page(cold &ColdPageData, target_cols u16, mut page Page) {
+	raw_ptr := if cold.compressed {
+		self.ensure_decomp_cap(cold.raw_len)
+		got := C.witty_lz4_decompress_fast(cold.blob, u32(cold.blob_len), self.decomp_ptr,
+			u32(cold.raw_len))
+		assert got == u32(cold.raw_len)
+		self.decomp_ptr
+	} else {
+		cold.blob
+	}
+	raw_view := lib_allocator.borrowed_array[u8](raw_ptr, int(cold.raw_len), int(cold.raw_len))
+
+	mut pos := 0
+	assert raw_view[0] == u8(0x57) && raw_view[1] == u8(0x43)
+	flags := raw_view[2]
+	pos = 3
+	size_cols := cold_get_u16(raw_view, pos)
+	pos += 2
+	size_rows := cold_get_u16(raw_view, pos)
+	pos += 2
+
+	page.dirty = (flags & (1 << 0)) != 0 || cold.dirty
+	has_styles := (flags & (1 << 1)) != 0
+	has_hyperlinks := (flags & (1 << 2)) != 0
+	page.size.cols = size_cols
+	page.size.rows = size_rows
+
+	// Styles
+	if has_styles {
+		scount := int(cold_get_u16(raw_view, pos))
+		pos += 2
+		for _ in 0 .. scount {
+			old_id := cold_get_u16(raw_view, pos)
+			pos += 2
+			ref_count := cold_get_u16(raw_view, pos)
+			pos += 2
+			sflags := cold_get_u16(raw_view, pos)
+			pos += 2
+			fg := cold_get_style_color(raw_view, &pos)
+			bg := cold_get_style_color(raw_view, &pos)
+			ul := cold_get_style_color(raw_view, &pos)
+			style := CellStyle{
+				flags:           StyleFlags{ value: sflags }
+				fg_color:        fg
+				bg_color:        bg
+				underline_color: ul
+			}
+			new_id := page.styles.add(style) or { default_style_id }
+			if new_id != default_style_id && ref_count > 1 {
+				page.styles.use_multiple(new_id, ref_count - 1)
+			}
+			self.ensure_style_remap_cap(int(old_id))
+			self.style_remap[int(old_id)] = u16(new_id)
+		}
+	}
+
+	// Hyperlinks
+	if has_hyperlinks {
+		hcount := int(cold_get_u16(raw_view, pos))
+		pos += 2
+		for _ in 0 .. hcount {
+			old_id := cold_get_u16(raw_view, pos)
+			pos += 2
+			ref_count := cold_get_u16(raw_view, pos)
+			pos += 2
+			id_tag := raw_view[pos]
+			pos++
+			id_kind := if id_tag == 0 {
+				vlen := int(cold_get_u16(raw_view, pos))
+				pos += 2
+				val := unsafe { tos(&raw_view[pos], vlen) }.clone()
+				pos += vlen
+				HyperlinkIdKind(HyperlinkExplicitId{ value: val })
+			} else {
+				off := cold_get_u32(raw_view, pos)
+				pos += 4
+				HyperlinkIdKind(HyperlinkImplicitId{ offset: off })
+			}
+			ulen := int(cold_get_u16(raw_view, pos))
+			pos += 2
+			uri := unsafe { tos(&raw_view[pos], ulen) }.clone()
+			pos += ulen
+			new_id := page.insert_hyperlink(Hyperlink{ id: id_kind, uri: uri }) or {
+				HyperlinkId(0)
+			}
+			if new_id != 0 && ref_count > 1 {
+				page.hyperlink_set.set.use_multiple(page.hyperlink_set.base, u16(new_id),
+					ref_count - 1)
+			}
+			self.ensure_hl_remap_cap(int(old_id))
+			self.hl_remap[int(old_id)] = u16(new_id)
+		}
+	}
+
+	// Rows: stream via fast C decoder and finish only 0xC2 rows in V.
+	layout := Page.layout(page.capacity)
+	mut cur_y := u16(0)
+	mut cur_pos := u32(pos)
+	mut pause_x := u16(0)
+	mut pause_trimmed := u16(0)
+	for cur_y < size_rows {
+		hit_slow := C.witty_cold_unpack_rows_batch(raw_ptr, u32(cold.raw_len), &cur_pos,
+			page.memory.data, u32(layout.rows_start), &cur_y, size_rows,
+			if has_styles { 1 } else { 0 }, self.style_remap.data, u32(self.style_remap.len),
+			&pause_x, &pause_trimmed)
+		if hit_slow == 0 {
+			break
+		}
+
+		// Finish row `y := int(cur_y)` from `x := int(pause_x)` (`tag == 0xC2` first).
+		y := int(cur_y)
+		mut x := int(pause_x)
+		trimmed := int(pause_trimmed)
+		pos = int(cur_pos)
+		mut first_tag_c2 := true
+		for x < trimmed {
+			tag := if first_tag_c2 {
+				first_tag_c2 = false
+				u8(0xC2)
+			} else {
+				t := raw_view[pos]
+				pos++
+				t
+			}
+			if tag >= 1 && tag <= 0x7F {
+				run := int(tag)
+				for i in 0 .. run {
+					page.rows[y].cells[x + i] = CellData{
+						content_tag: .codepoint
+						codepoint:   u32(raw_view[pos + i])
+					}
+				}
+				pos += run
+				x += run
+				continue
+			}
+			if tag >= 0x80 && tag <= 0xBF {
+				rep := int(tag & 0x3F) + 4
+				sub := raw_view[pos]
+				pos++
+				mut cell := CellData{}
+				if sub == 0x01 {
+					cell = CellData{
+						content_tag: .codepoint
+						codepoint:   u32(raw_view[pos])
+					}
+					pos++
+				} else {
+					raw := cold_get_u64(raw_view, pos)
+					pos += 8
+					unsafe {
+						*(&u64(&cell)) = raw
+					}
+					if has_styles && cell.style_id != 0 {
+						cell.style_id = u32(self.style_remap[int(cell.style_id)])
+					}
+				}
+				for i in 0 .. rep {
+					page.rows[y].cells[x + i] = cell
+				}
+				x += rep
+				continue
+			}
+			if tag == 0xC1 {
+				cp := cold_get_u16(raw_view, pos)
+				pos += 2
+				sid := raw_view[pos]
+				pos++
+				w := unsafe { CellWide(raw_view[pos]) }
+				pos++
+				mapped_sid := if has_styles && sid != 0 {
+					u32(self.style_remap[int(sid)])
+				} else {
+					u32(0)
+				}
+				page.rows[y].cells[x] = CellData{
+					content_tag: .codepoint
+					codepoint:   u32(cp)
+					style_id:    mapped_sid
+					wide:        w
+				}
+				x++
+				continue
+			}
+			if tag == 0xC0 {
+				raw := cold_get_u64(raw_view, pos)
+				pos += 8
+				mut cell := CellData{}
+				unsafe {
+					*(&u64(&cell)) = raw
+				}
+				if has_styles && cell.style_id != 0 {
+					cell.style_id = u32(self.style_remap[int(cell.style_id)])
+				}
+				page.rows[y].cells[x] = cell
+				x++
+				continue
+			}
+			// 0xC2: cell with grapheme and/or hyperlink
+			raw := cold_get_u64(raw_view, pos)
+			pos += 8
+			mut cell := CellData{}
+			unsafe {
+				*(&u64(&cell)) = raw
+			}
+			if has_styles && cell.style_id != 0 {
+				cell.style_id = u32(self.style_remap[int(cell.style_id)])
+			}
+			has_g := cell.has_grapheme()
+			has_h := cell.has_hyperlink
+			cell.content_tag = if has_g { ContentTag.codepoint } else { cell.content_tag }
+			cell.has_hyperlink = false
+			page.rows[y].cells[x] = cell
+
+			if has_g {
+				glen := int(cold_get_u16(raw_view, pos))
+				pos += 2
+				self.grapheme_tmp.clear()
+				for _ in 0 .. glen {
+					self.grapheme_tmp << cold_get_u32(raw_view, pos)
+					pos += 4
+				}
+				if self.grapheme_tmp.len > 0 {
+					page.set_graphemes(uint(y), uint(x), self.grapheme_tmp) or {}
+				}
+			}
+			if has_h {
+				old_hl := cold_get_u16(raw_view, pos)
+				pos += 2
+				if has_hyperlinks && old_hl != 0 {
+					new_hl := HyperlinkId(self.hl_remap[int(old_hl)])
+					if new_hl != 0 {
+						page.set_hyperlink(uint(y), uint(x), new_hl) or {}
+					}
+				}
+			}
+			x++
+		}
+		cur_pos = u32(pos)
+		cur_y++
+	}
+
+	// Apply any pending non-reflow column shrink that occurred while cold,
+	// then restore the cold node's current logical column count (which may
+	// have grown back after shrinking while staying within capacity.cols).
+	if cold.clamped_cols < size_cols {
+		for y in 0 .. int(page.size.rows) {
+			page.clear_cells(uint(y), uint(cold.clamped_cols), uint(size_cols))
+		}
+	}
+	page.size.cols = target_cols
+}

@@ -1,6 +1,7 @@
 module build_support
 
 import json2
+import native_libintl
 import os
 
 fn (d Driver) macos_configuration() string {
@@ -21,7 +22,11 @@ pub fn (d Driver) write_macos_plist(output string) ! {
 	os.mkdir_all(os.dir(output))!
 	mut generated := settings.clone()
 	generated['CFBundleIdentifier'] = settings['PRODUCT_BUNDLE_IDENTIFIER']
-	generated['CFBundleShortVersionString'] = settings['MARKETING_VERSION']
+	generated['CFBundleShortVersionString'] = if d.cfg.version.len > 0 {
+		d.cfg.version
+	} else {
+		read_version_file(d.cfg.root) or { settings['MARKETING_VERSION'] }
+	}
 	generated['CFBundleVersion'] = settings['CURRENT_PROJECT_VERSION']
 	generated['CFBundleExecutable'] = settings['EXECUTABLE_NAME']
 	generated['CFBundleName'] = 'Witty'
@@ -92,14 +97,36 @@ pub fn (d Driver) build_macos_app(native_only bool) !string {
 		'--accent-color', 'AccentColor', '--output-partial-info-plist', asset_plist,
 		os.join_path(asset_root, 'Assets.xcassets')], environment, true)!
 	checked_process(d.cfg.root, ['/usr/libexec/PlistBuddy', '-c', 'Merge ' + asset_plist, info])!
-	os.cp(os.join_path(d.cfg.root, 'Witty.app', 'Contents', 'Resources', 'Witty.icns'),
+	os.cp(os.join_path(d.cfg.root, 'build_assets', 'macos', 'Witty.icns'),
 		os.join_path(contents, 'Resources', 'Witty.icns'))!
+	metallib := selected.cache_path('native', 'witty.metallib')
+	if os.is_file(metallib) {
+		os.cp(metallib, os.join_path(contents, 'Resources', 'witty.metallib'))!
+	}
 	for resource in ['bat', 'fish', 'witty', 'locale', 'man', 'nvim', 'terminfo', 'vim', 'zsh', 'bash-completion'] {
 		path := os.join_path(d.cfg.prefix, 'share', resource)
 		if os.exists(path) { checked_process(d.cfg.root, ['cp', '-R', path, os.join_path(contents, 'Resources')])! }
 	}
 	sparkle := d.build_sparkle()!
 	checked_process(d.cfg.root, ['cp', '-R', sparkle, os.join_path(contents, 'Frameworks')])!
+	if selected.cfg.i18n {
+		mut dylib_intl := os.join_path(selected.native_dir(), native_libintl.dylib_name)
+		if !os.is_file(dylib_intl) {
+			gettext_prefix := native_libintl.system_gettext_prefix()
+			if gettext_prefix.len > 0 {
+				candidate := os.join_path(gettext_prefix, 'lib', native_libintl.dylib_name)
+				if os.is_file(candidate) {
+					dylib_intl = candidate
+				}
+			}
+		}
+		if os.is_file(dylib_intl) {
+			bundled_intl := os.join_path(contents, 'Frameworks', native_libintl.dylib_name)
+			os.cp(dylib_intl, bundled_intl)!
+			checked_process(d.cfg.root, ['codesign', '--force', '--sign', '-', '--options', 'runtime',
+				bundled_intl])!
+		}
+	}
 	// Sparkle ships signed. Sign Witty separately so its entitlements apply only to Witty.
 	checked_process(d.cfg.root, ['codesign', '--force', '--sign', '-', '--options', 'runtime',
 		'--entitlements', os.join_path(asset_root, 'Witty${configuration}.entitlements'), app])!

@@ -3,41 +3,52 @@ module build_support
 import os
 
 fn test_config_source_defaults_and_cross_target_decisions() ! {
-	root := os.dir(@FILE)
-	linux := init_config(root, ['-Dtarget=x86_64-linux-gnu', '-Dversion-string=1.3.0'])!
+	root := @VMODROOT
+	base_version := read_version_file(root)!
+	assert check_version_sync(root)! == base_version
+	linux := init_config(root, ['-Dtarget=x86_64-linux-gnu'])!
+	assert linux.version.starts_with(base_version)
 	assert linux.app_runtime == 'ui'
 	assert linux.font_backend == 'fontconfig_freetype'
 	assert linux.renderer == 'opengl'
 	assert linux.i18n && linux.simd && !linux.sentry
 	assert linux.emit_exe && linux.emit_themes && linux.emit_terminfo && linux.emit_termcap
 	assert !linux.strip && !linux.pie && !linux.emit_xcframework
-	mac := init_config(root, ['-Dtarget=aarch64-macos', '-Dversion-string=1.3.0', '-Doptimize=ReleaseSafe'])!
+	mac := init_config(root, ['-Dtarget=aarch64-macos', '-Dversion-string=${base_version}', '-Doptimize=ReleaseSafe'])!
 	assert mac.target.minimum == '13.0'
 	assert mac.app_runtime == 'ui' && mac.renderer == 'metal' && mac.font_backend == 'coretext'
 	assert mac.emit_macos_app == host_target().darwin() && !mac.emit_xcframework
-	assert mac.sentry && mac.i18n && !mac.strip && !mac.emit_terminfo && !mac.emit_termcap
+	assert !mac.sentry && mac.i18n && !mac.strip && !mac.emit_terminfo && !mac.emit_termcap
+	mac_sentry := init_config(root, ['-Dtarget=aarch64-macos', '-Dsentry=true'])!
+	assert mac_sentry.sentry
+	for os_target in ['x86_64-linux-gnu', 'aarch64-macos', 'x86_64-windows-gnu'] {
+		sw := init_config(root, ['-Dtarget=${os_target}', '-Drenderer=software'])!
+		assert sw.app_runtime == 'ui' && sw.renderer == 'software'
+	}
 	assert !mac.system_libraries['freetype'] && !mac.system_libraries['glslang']
-	windows := init_config(root, ['-Dtarget=x86_64-windows-gnu', '-Dversion-string=1.3.0'])!
+	windows := init_config(root, ['-Dtarget=x86_64-windows-gnu', '-Dversion-string=${base_version}'])!
 	assert windows.app_runtime == 'ui' && windows.renderer == 'opengl' && windows.emit_exe
 	assert !windows.emit_macos_app && !windows.emit_xcframework
-	vinix := init_config(root, ['-Dtarget=aarch64-vinix', '-Dversion-string=1.3.0'])!
+	vinix := init_config(root, ['-Dtarget=aarch64-vinix', '-Dversion-string=${base_version}'])!
 	assert vinix.target.abi == 'musl'
 	assert vinix.app_runtime == 'ui' && vinix.renderer == 'software' && vinix.emit_exe
 	assert vinix.mode == .release_small
 	assert 'aarch64-unknown-linux-musl' in vinix.native_arguments()
 	embedded := init_config(root, ['-Dtarget=aarch64-macos', '-Dapp-runtime=none',
-		'-Dversion-string=1.3.0'])!
+		'-Dversion-string=${base_version}'])!
 	assert !embedded.emit_macos_app
-	wasm := init_config(root, ['-Dtarget=wasm32-freestanding', '-Dversion-string=1.3.0'])!
+	wasm := init_config(root, ['-Dtarget=wasm32-freestanding', '-Dversion-string=${base_version}'])!
 	assert !wasm.simd && !wasm.i18n && !wasm.sentry
+	assert wasm.mode == .release_small
+	assert '-prod' in wasm.options(.wasm_module)!
 	assert wasm.renderer == 'webgl' && wasm.font_backend == 'web_canvas'
 	assert wasm.wasm_target == 'browser' && wasm.wasm_shared
-	ios := init_config(root, ['-Dtarget=aarch64-ios-simulator', '-Dversion-string=1.3.0'])!
+	ios := init_config(root, ['-Dtarget=aarch64-ios-simulator', '-Dversion-string=${base_version}'])!
 	assert ios.target.minimum == '17.0' && ios.font_backend == 'coretext' && ios.renderer == 'metal'
 }
 
 fn test_config_source_artifacts_overrides_and_retargeting() ! {
-	root := os.dir(@FILE)
+	root := @VMODROOT
 	cfg := init_config(root, ['--system', '-Dtarget=x86_64-linux-gnu', '-Dversion-string=2.1.0-beta.1',
 		'-Doptimize=ReleaseSmall', '-Demit-bench', '-Demit-docs=false',
 		'-fsys=glslang', 'run', '--', '+version'])!
@@ -62,7 +73,125 @@ fn test_config_rejects_invalid_build_options() {
 		['-Dtarget=aarch64-macos', '-Dapp-runtime=none', '-Demit-macos-app'],
 		['-Dtarget=aarch64-vinix', '-Drenderer=opengl'],
 		['-Dtarget=aarch64-vinix', '-Dflatpak'],
+		['-Dtarget=wasm32-freestanding', '-Drenderer=software'],
+		['-Dtarget=aarch64-macos', '-Dwayland=true'],
+		['-Dtarget=x86_64-linux-gnu', '-Dwayland=maybe'],
 		['-Dtarget=x86_64-vinix-gnu']] {
-		if _ := init_config(os.dir(@FILE), args) { assert false } else { assert err.msg().len > 0 }
+		if _ := init_config(@VMODROOT, args) { assert false } else { assert err.msg().len > 0 }
 	}
+}
+
+fn test_wayland_option_and_x11_fallback_detection() ! {
+	root := @VMODROOT
+	wl_on := init_config(root, ['-Dtarget=x86_64-linux-gnu', '-Dwayland=true'])!
+	assert wl_on.wayland
+	assert 'sokol_wayland' in wl_on.options(.exe)!
+	assert 'sokol_wayland' !in wl_on.options(.lib)!
+
+	wl_off := init_config(root, ['-Dtarget=x86_64-linux-gnu', '-Dwayland=false'])!
+	assert !wl_off.wayland
+	assert 'sokol_wayland' !in wl_off.options(.exe)!
+
+	wl_sw := init_config(root, ['-Dtarget=x86_64-linux-gnu', '-Drenderer=software', '-Dwayland=true'])!
+	assert 'sokol_wayland' !in wl_sw.options(.exe)!
+
+	tmp := os.join_path(os.temp_dir(), 'witty-wayland-probe-${os.getpid()}')
+	sapp_dir := os.join_path(tmp, 'vlib', 'sokol', 'sapp')
+	os.mkdir_all(sapp_dir)!
+	defer { os.rmdir_all(tmp) or {} }
+	fake_v := os.join_path(tmp, 'v')
+	os.write_file(fake_v, '#!/bin/sh\nexit 0\n')!
+	wl_file := os.join_path(sapp_dir, 'sapp_wayland_linux.v')
+	os.write_file(wl_file, 'module sapp\npub fn wl_run(desc &Desc) {}\n')!
+	assert !sokol_wayland_x11_fallback_supported(fake_v)
+	os.write_file(wl_file, 'module sapp\npub fn wl_run(desc &Desc) { x11_run() }\n')!
+	assert sokol_wayland_x11_fallback_supported(fake_v)
+}
+
+fn test_release_c_backend_pic_and_gc_sections() ! {
+	root := @VMODROOT
+	cfg := init_config(root, ['-Dtarget=x86_64-linux-gnu', '-Doptimize=ReleaseFast', '-Dstrip=true'])!
+	driver := Driver{cfg: cfg}
+	args := driver.v_backend_arguments(.exe, NativeDeps{}, 'c')!
+	assert '-ffunction-sections' in args
+	assert '-fdata-sections' in args
+	assert '-fno-asynchronous-unwind-tables' in args
+	assert args.any(it.contains('-Wl,--gc-sections'))
+}
+
+fn test_fastc_noalloc_backend_selection() ! {
+	old_backend := os.getenv_opt('WITTY_BACKEND')
+	old_fastc := os.getenv_opt('FASTC')
+	defer {
+		if value := old_backend {
+			os.setenv('WITTY_BACKEND', value, true)
+		} else {
+			os.unsetenv('WITTY_BACKEND')
+		}
+		if value := old_fastc {
+			os.setenv('FASTC', value, true)
+		} else {
+			os.unsetenv('FASTC')
+		}
+	}
+	os.unsetenv('WITTY_BACKEND')
+	os.unsetenv('FASTC')
+
+	tmp := os.join_path(os.temp_dir(), 'witty-fastc-noalloc-${os.getpid()}')
+	fastc_dir := os.join_path(tmp, 'vlib', 'v', 'gen', 'fastc')
+	os.mkdir_all(fastc_dir)!
+	defer { os.rmdir_all(tmp) or {} }
+	fake_v := os.join_path(tmp, 'v')
+	os.write_file(fake_v, '#!/bin/sh\nexit 0\n')!
+	fn_file := os.join_path(fastc_dir, 'fn.v')
+
+	host := host_target()
+	cfg := Config{
+		root:        @VMODROOT
+		compiler:    fake_v
+		target:      host
+		mode:        .debug
+		app_runtime: 'ui'
+	}
+	driver := Driver{cfg: cfg}
+
+	// Unpatched abb0ed032a rejection string falls back to C backend.
+	os.write_file(fn_file, "module fastc\nfn foo() { return g.unsupported('fastc parser does not support @[noalloc]') }\n")!
+	assert !fastc_supports_noalloc(fake_v)
+	assert driver.app_backend() == 'c'
+
+	// Unpatched upstream V rejection string falls back to C backend.
+	os.write_file(fn_file, "module fastc\nfn foo() { return g.unsupported('@[noalloc] contracts; use the C backend') }\n")!
+	assert !fastc_supports_noalloc(fake_v)
+	assert driver.app_backend() == 'c'
+
+	// Patched V accepting function @[noalloc] contracts selects FastC on Linux/macOS debug.
+	os.write_file(fn_file, "module fastc\nfn foo() { return g.unsupported('@[noalloc] contracts on non-function declarations; use the C backend') }\n")!
+	assert fastc_supports_noalloc(fake_v)
+	if host.os in ['linux', 'macos'] {
+		assert driver.app_backend() == 'fastc'
+	}
+}
+
+fn test_wasm_vt_link_flags() ! {
+	flags := wasm_vt_link_flags(@VMODROOT, ['lib_vt.v', 'lib_vt_c.v', 'lib_allocator_wasm32.v'])!
+	assert '-sSTANDALONE_WASM=1' in flags
+	assert '-sGLOBAL_BASE=65536' in flags
+	assert '-sSTACK_SIZE=2097152' in flags
+	assert '-sALLOW_MEMORY_GROWTH=1' in flags
+	assert '-sMODULARIZE=1' in flags
+	assert '-sEXPORT_NAME=GhosttyVT' in flags
+	assert '--no-entry' in flags
+}
+
+fn test_partition_test_files_isolates_scale_tests() {
+	files := [
+		'ascii/ascii_test.v',
+		'terminal/page_list_scale_test.v',
+		'terminal/page_list_test.v',
+	]
+	normal, serial := partition_test_files(files)
+	assert normal == ['ascii/ascii_test.v', 'terminal/page_list_test.v']
+	assert serial == ['terminal/page_list_scale_test.v']
+	assert normal.len + serial.len == files.len
 }

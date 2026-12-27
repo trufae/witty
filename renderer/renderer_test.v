@@ -1,6 +1,7 @@
 module renderer
 
 import font
+import font.shaper as fontshaper
 import terminal
 import configpkg
 import datastruct
@@ -377,7 +378,7 @@ fn test_cell_contents_resize() ! {
 	assert cells.fg_rows.lists.len == 26
 	assert cells.fg_rows.lists[0].len == 0
 	assert cells.fg_rows.lists[0].cap >= 1
-	assert cells.fg_rows.lists[1].cap >= 80 * 3
+	assert cells.fg_rows.lists[1].cap >= 80
 	assert cells.fg_rows.lists[25].len == 0
 	assert cells.fg_rows.lists[25].cap >= 1
 }
@@ -1097,4 +1098,460 @@ fn test_background_color_alpha_uses_native_glass_material() {
 		assert background_color_alpha(0.5, configpkg.BackgroundBlurMacosGlassRegular{}) == 128
 		assert background_color_alpha(0.5, configpkg.BackgroundBlurMacosGlassClear{}) == 128
 	}
+}
+
+fn test_clean_frame_skip_and_cursor_blink_invalidation() ! {
+	mut library := font.Library.init()!
+	defer { library.deinit() }
+	mut collection := font.Collection.init()
+	collection.load_options = font.LoadOptions{
+		library: library
+		size:    font.DesiredSize{
+			points: 12
+			xdpi:   96
+			ydpi:   96
+		}
+	}
+	load_opts := collection.load_options or { return error('missing font load options') }
+	collection.add(font.Face.init_mem(library, font.embedded_regular, load_opts.face_options())!, font.AddOptions{
+		style:           .regular
+		fallback:        false
+		size_adjustment: .none_
+	})!
+	mut grid := font.SharedGrid.init(font.CodepointResolver{
+		collection: collection
+	})!
+	defer { grid.deinit() }
+	mut font_shaper := fontshaper.NativeShaper.init_backend(grid.backend(), font.ShaperOptions{})!
+	mut font_shaper_cache := font.ShaperCache.init()
+
+	mut term := terminal.Terminal.init(terminal.Options{ cols: 4, rows: 2 })!
+	defer { term.deinit() }
+	state := RenderState{
+		mutex:     sync.new_mutex()
+		terminal_: &term
+	}
+	defer { state.mutex.destroy() }
+	mut render := Renderer{
+		font_grid:         &grid
+		font_shaper:       font_shaper
+		font_shaper_cache: font_shaper_cache
+		images:            ImageRenderState.empty()
+	}
+	defer {
+		render.font_shaper.deinit()
+		render.font_shaper_cache.deinit()
+	}
+
+	// First frame always builds cells.
+	render.update_frame(&state, true)!
+	assert render.cells_rebuilt
+	assert render.has_rendered_frame
+
+	// Clearing cells_rebuilt (as draw_frame does) and updating again with no
+	// terminal/cursor/focus/preedit changes must skip rebuild_cells cleanly.
+	render.cells_rebuilt = false
+	render.update_frame(&state, true)!
+	assert !render.cells_rebuilt
+
+	// Cursor blink toggle must invalidate and rebuild.
+	render.update_frame(&state, false)!
+	assert render.cells_rebuilt
+
+	// Returning to clean state skips again.
+	render.cells_rebuilt = false
+	render.update_frame(&state, false)!
+	assert !render.cells_rebuilt
+
+	// New terminal output marks dirty and triggers rebuild.
+	mut stream := term.vt_stream()
+	defer { stream.deinit() }
+	stream.next_slice('A'.bytes())!
+	render.update_frame(&state, false)!
+	assert render.cells_rebuilt
+}
+
+fn test_software_fallback_framebuffer_lifecycle() ! {
+	mut render := Renderer{
+		images: ImageRenderState.empty()
+	}
+	assert !render.is_software_fallback()
+	render.enable_software_fallback()
+	assert render.is_software_fallback()
+	assert render.is_software()
+
+	mut fb := SoftwareFramebuffer{}
+	fb.reserve(16, 8)!
+	assert fb.pixels.len == 128
+	assert fb.rgba.len == 512
+	assert fb.width == 16 && fb.height == 8
+	fb.deinit()
+	assert fb.pixels.len == 0
+	assert fb.rgba.len == 0
+}
+
+struct MockInspectorOverlayHost {
+	bridge   InspectorOverlayBridge
+mut:
+	features []OverlayFeature
+}
+
+fn mock_inspector_overlay_features(ptr voidptr) []OverlayFeature {
+	host := unsafe { &MockInspectorOverlayHost(ptr) }
+	return host.features.clone()
+}
+
+fn test_search_matches_dirty_invalidates_clean_frame_skip() ! {
+	mut term := terminal.Terminal.init(terminal.Options{ cols: 4, rows: 2 })!
+	defer { term.deinit() }
+	state := RenderState{
+		mutex:     sync.new_mutex()
+		terminal_: &term
+	}
+	defer { state.mutex.destroy() }
+	mut render := Renderer{
+		images: ImageRenderState.empty()
+	}
+
+	render.update_frame(&state, true)!
+	assert render.cells_rebuilt
+	render.cells_rebuilt = false
+
+	// Clean frame skips rebuild.
+	render.update_frame(&state, true)!
+	assert !render.cells_rebuilt
+
+	// Marking search_matches_dirty on an otherwise clean terminal must NOT skip.
+	render.search_matches_dirty = true
+	render.update_frame(&state, true)!
+	assert !render.search_matches_dirty
+	assert render.cells_rebuilt
+}
+
+fn test_open_inspector_overlay_updates_invalidate_clean_frame_skip() ! {
+	mut term := terminal.Terminal.init(terminal.Options{ cols: 4, rows: 2 })!
+	defer { term.deinit() }
+	mut host := MockInspectorOverlayHost{
+		bridge:   InspectorOverlayBridge{
+			overlay_features_fn: mock_inspector_overlay_features
+		}
+		features: [.semantic_prompts]
+	}
+	mut state := RenderState{
+		mutex:     sync.new_mutex()
+		terminal_: &term
+		inspector: voidptr(&host)
+	}
+	defer { state.mutex.destroy() }
+	mut render := Renderer{
+		images: ImageRenderState.empty()
+		size:   Size{
+			screen: ScreenSize{ width: 40, height: 32 }
+			cell:   CellSize{ width: 10, height: 16 }
+		}
+	}
+
+	// Open overlay on frame 1.
+	render.update_frame(&state, true)!
+	assert render.cells_rebuilt
+	assert render.overlay != none
+	assert render.last_overlay_hash != 0
+	render.cells_rebuilt = false
+
+	// Unchanged open overlay skips clean frame.
+	render.update_frame(&state, true)!
+	assert !render.cells_rebuilt
+
+	// Changing overlay features while overlay stays open (overlay_active == true
+	// on both frames) must invalidate clean-frame skip and update overlay hash.
+	prev_hash := render.last_overlay_hash
+	host.features = [.semantic_prompts, .highlight_hyperlinks]
+	render.update_frame(&state, true)!
+	assert render.cells_rebuilt
+	assert render.last_overlay_hash != prev_hash
+	render.cells_rebuilt = false
+
+	// Closing the overlay must also invalidate clean-frame skip.
+	host.features = []
+	render.update_frame(&state, true)!
+	assert render.cells_rebuilt
+	assert render.overlay == none
+	assert render.last_overlay_hash == 0
+}
+
+fn test_background_opacity_preserves_translucent_alpha_in_uniforms_and_software() ! {
+	mut term := terminal.Terminal.init(terminal.Options{ cols: 2, rows: 1 })!
+	defer { term.deinit() }
+	term.colors.background = terminal.DynamicRGB.init(terminal.RGB{ r: 40, g: 80, b: 120 })
+	state := RenderState{
+		mutex:     sync.new_mutex()
+		terminal_: &term
+	}
+	defer { state.mutex.destroy() }
+	mut cfg := configpkg.Config.default_config()
+	cfg.background_opacity = 0.5
+	mut render := Renderer{
+		config: DerivedConfig.init(&cfg)!
+		images: ImageRenderState.empty()
+		size:   Size{
+			screen: ScreenSize{ width: 20, height: 16 }
+			cell:   CellSize{ width: 10, height: 16 }
+		}
+	}
+	defer { render.config.deinit() }
+
+	render.update_frame(&state, false)!
+	assert render.uniforms.bg_color[3] == 128
+
+	$if !vinix ? && !renderer_software ? && (renderer_opengl ? || (!renderer_metal ? && !macos && !ios)) {
+		packed := gl_uniforms(render.uniforms)
+		assert packed.bg_color[3] == 128
+	}
+
+	// Verify software rasterizer also preserves premultiplied translucent alpha.
+	mut grid := font.SharedGrid{
+		metrics: font.Metrics{ cell_width: 10, cell_height: 16 }
+		lock:    sync.new_rwmutex()
+	}
+	defer { grid.lock.destroy() }
+	render.font_grid = &grid
+	render.enable_software_fallback()
+	assert render.draw_software_framebuffer(20, 16, true)
+	rgba, w, h := render.software_framebuffer_rgba()
+	assert w == 20 && h == 16
+	assert rgba.len == 20 * 16 * 4
+	assert rgba[3] == 128
+}
+
+fn test_cell_contents_right_sized_capacity_and_transient_trim() ! {
+	mut cells := CellContents{}
+	cells.resize(GridSize{ columns: 80, rows: 24 })!
+	// Foreground row lists start at 1x columns capacity instead of 3x worst-case,
+	// while still growing on demand for decorated/combining cells.
+	assert cells.fg_rows.lists[1].cap == 80
+	assert cells.fg_rows.lists[0].cap == 1
+	assert cells.fg_rows.lists[25].cap == 1
+
+	// Simulate a transient burst exceeding 8x columns and > 256 elements on row 0.
+	for i in 0 .. 700 {
+		cells.add(.text, CellText{
+			grid_pos: [u16(i % 80), 0]!
+		})!
+	}
+	assert cells.fg_rows.lists[1].cap >= 700
+	cells.clear(0)
+	assert cells.fg_rows.lists[1].len == 0
+	assert cells.fg_rows.lists[1].cap == 80
+}
+
+fn test_software_lut_blending_and_dirty_row_partial_redraw() ! {
+	mut library := font.Library.init()!
+	defer { library.deinit() }
+	mut collection := font.Collection.init()
+	collection.load_options = font.LoadOptions{
+		library: library
+		size:    font.DesiredSize{
+			points: 12
+			xdpi:   96
+			ydpi:   96
+		}
+	}
+	load_opts := collection.load_options or { return error('missing font load options') }
+	collection.add(font.Face.init_mem(library, font.embedded_regular, load_opts.face_options())!, font.AddOptions{
+		style:           .regular
+		fallback:        false
+		size_adjustment: .none_
+	})!
+	mut grid := font.SharedGrid.init(font.CodepointResolver{
+		collection: collection
+	})!
+	defer { grid.deinit() }
+	mut font_shaper := fontshaper.NativeShaper.init_backend(grid.backend(), font.ShaperOptions{})!
+	mut font_shaper_cache := font.ShaperCache.init()
+
+	mut term := terminal.Terminal.init(terminal.Options{ cols: 4, rows: 4 })!
+	defer { term.deinit() }
+	term.colors.background = terminal.DynamicRGB.init(terminal.RGB{ r: 10, g: 20, b: 30 })
+	term.colors.foreground = terminal.DynamicRGB.init(terminal.RGB{ r: 220, g: 230, b: 240 })
+	term.modes.set(.cursor_visible, true)
+	state := RenderState{
+		mutex:     sync.new_mutex()
+		terminal_: &term
+	}
+	defer { state.mutex.destroy() }
+	mut stream := term.vt_stream()
+	defer { stream.deinit() }
+	// Keep block cursor on row 3 (>= 3) while rows 0..2 remain clean.
+	stream.next_slice('\x1b[4;1H'.bytes())!
+
+	mut cfg := configpkg.Config.default_config()
+	cfg.background_opacity = 0.5
+	cw := grid.metrics.cell_width
+	ch := grid.metrics.cell_height
+	sw := cw * 4
+	sh := ch * 4
+	mut render := Renderer{
+		config:            DerivedConfig.init(&cfg)!
+		images:            ImageRenderState.empty()
+		font_grid:         &grid
+		font_shaper:       font_shaper
+		font_shaper_cache: font_shaper_cache
+		size:              Size{
+			screen: ScreenSize{ width: sw, height: sh }
+			cell:   CellSize{ width: cw, height: ch }
+		}
+	}
+	defer {
+		render.config.deinit()
+		render.font_shaper.deinit()
+		render.font_shaper_cache.deinit()
+		render.software_fb.deinit()
+	}
+	render.enable_software_fallback()
+
+	// Frame 1: full initial draw (premultiplied translucent bg: (10,20,30) * 128/255).
+	render.update_frame(&state, true)!
+	assert render.draw_software_framebuffer(sw, sh, false)
+	assert render.software_dirty_rows == [u8(0), u8(0), u8(0), u8(0)]
+	assert !render.software_full_dirty
+	rgba0, w, h := render.software_framebuffer_rgba()
+	assert w == sw && h == sh
+	assert render.uniforms.bg_color == [u8(10), 20, 30, 128]!
+	assert rgba0[0] == 5
+	assert rgba0[1] == 10
+	assert rgba0[2] == 15
+	assert rgba0[3] == 128
+
+	// Clean frame should skip redraw completely.
+	render.update_frame(&state, true)!
+	assert !render.draw_software_framebuffer(sw, sh, false)
+
+	// Dirty only row 3 with an explicit opaque cell background, glyph 'A' at (2,3),
+	// and block cursor advancing to (3,3) while rows 0..1 stay clean.
+	row_bytes := int(sw * ch * 4)
+	clean_rows01_snapshot := rgba0[..row_bytes * 2].clone()
+	stream.next_slice('\x1b[4;3H\x1b[48;2;200;100;50mA\x1b[0m'.bytes())!
+
+	render.update_frame(&state, true)!
+	assert render.software_dirty_rows == [u8(0), u8(0), u8(0), u8(1)]
+	assert render.uniforms.cursor_pos == [u16(3), u16(3)]!
+	assert !render.software_full_dirty
+	assert render.draw_software_framebuffer(sw, sh, false)
+	assert render.software_dirty_rows == [u8(0), u8(0), u8(0), u8(0)]
+
+	rgba1, _, _ := render.software_framebuffer_rgba()
+	assert rgba1[..row_bytes * 2] == clean_rows01_snapshot
+	cell_px := (3 * int(ch) * int(sw) + 2 * int(cw)) * 4
+	assert rgba1[cell_px + 0] == 200
+	assert rgba1[cell_px + 1] == 100
+	assert rgba1[cell_px + 2] == 50
+	assert rgba1[cell_px + 3] == 255
+	// Block cursor at (3,3) must be painted over row 3 despite rows 0..1 being clean.
+	cursor_px := ((3 * int(ch) + 2) * int(sw) + 3 * int(cw) + 2) * 4
+	assert rgba1[cursor_px + 0] == 220
+	assert rgba1[cursor_px + 1] == 230
+	assert rgba1[cursor_px + 2] == 240
+	assert rgba1[cursor_px + 3] == 255
+
+	// Forced full redraw must match the partial dirty-row framebuffer byte-for-byte.
+	partial_copy := rgba1.clone()
+	assert render.draw_software_framebuffer(sw, sh, true)
+	rgba_full, _, _ := render.software_framebuffer_rgba()
+	assert rgba_full == partial_copy
+}
+
+fn test_software_non_block_cursor_blink_and_visibility_dirty_rows() ! {
+	mut library := font.Library.init()!
+	defer { library.deinit() }
+	mut collection := font.Collection.init()
+	collection.load_options = font.LoadOptions{
+		library: library
+		size:    font.DesiredSize{
+			points: 12
+			xdpi:   96
+			ydpi:   96
+		}
+	}
+	load_opts := collection.load_options or { return error('missing font load options') }
+	collection.add(font.Face.init_mem(library, font.embedded_regular, load_opts.face_options())!, font.AddOptions{
+		style:           .regular
+		fallback:        false
+		size_adjustment: .none_
+	})!
+	mut grid := font.SharedGrid.init(font.CodepointResolver{
+		collection: collection
+	})!
+	defer { grid.deinit() }
+	mut font_shaper := fontshaper.NativeShaper.init_backend(grid.backend(), font.ShaperOptions{})!
+	mut font_shaper_cache := font.ShaperCache.init()
+
+	mut term := terminal.Terminal.init(terminal.Options{ cols: 4, rows: 3 })!
+	defer { term.deinit() }
+	term.colors.background = terminal.DynamicRGB.init(terminal.RGB{ r: 10, g: 20, b: 30 })
+	term.colors.foreground = terminal.DynamicRGB.init(terminal.RGB{ r: 220, g: 230, b: 240 })
+	state := RenderState{
+		mutex:     sync.new_mutex()
+		terminal_: &term
+	}
+	defer { state.mutex.destroy() }
+	mut stream := term.vt_stream()
+	defer { stream.deinit() }
+	// Enable blinking bar cursor (DECSCUSR 5) on row 1 (clean row).
+	stream.next_slice('\x1b[5 q\x1b[2;2H'.bytes())!
+
+	mut cfg := configpkg.Config.default_config()
+	cw := grid.metrics.cell_width
+	ch := grid.metrics.cell_height
+	sw := cw * 4
+	sh := ch * 3
+	mut render := Renderer{
+		config:            DerivedConfig.init(&cfg)!
+		images:            ImageRenderState.empty()
+		font_grid:         &grid
+		font_shaper:       font_shaper
+		font_shaper_cache: font_shaper_cache
+		size:              Size{
+			screen: ScreenSize{ width: sw, height: sh }
+			cell:   CellSize{ width: cw, height: ch }
+		}
+	}
+	defer {
+		render.config.deinit()
+		render.font_shaper.deinit()
+		render.font_shaper_cache.deinit()
+		render.software_fb.deinit()
+	}
+	render.enable_software_fallback()
+
+	// Blink visible on frame 1.
+	render.update_frame(&state, true)!
+	assert render.uniforms.cursor_pos == [u16(0xffff), u16(0xffff)]!
+	assert render.software_last_cursor_row == 1
+	assert render.software_last_cursor_style? == .bar
+	assert render.draw_software_framebuffer(sw, sh, false)
+	rgba_on, _, _ := render.software_framebuffer_rgba()
+	cursor_on_snapshot := rgba_on.clone()
+
+	// Blink toggles off while terminal rows remain clean: row 1 must be marked dirty.
+	render.update_frame(&state, false)!
+	assert render.software_dirty_rows == [u8(0), u8(1), u8(0)]
+	assert render.software_last_cursor_row == 0xffff
+	assert render.software_last_cursor_style == none
+	assert !render.software_full_dirty
+	assert render.draw_software_framebuffer(sw, sh, false)
+	rgba_off, _, _ := render.software_framebuffer_rgba()
+	assert rgba_off != cursor_on_snapshot
+	cursor_off_partial := rgba_off.clone()
+	assert render.draw_software_framebuffer(sw, sh, true)
+	rgba_off_full, _, _ := render.software_framebuffer_rgba()
+	assert rgba_off_full == cursor_off_partial
+
+	// Blink toggles back on: row 1 must be marked dirty and restore exact bar cursor pixels.
+	render.update_frame(&state, true)!
+	assert render.software_dirty_rows == [u8(0), u8(1), u8(0)]
+	assert render.software_last_cursor_row == 1
+	assert render.software_last_cursor_style? == .bar
+	assert render.draw_software_framebuffer(sw, sh, false)
+	rgba_restored, _, _ := render.software_framebuffer_rgba()
+	assert rgba_restored == cursor_on_snapshot
 }

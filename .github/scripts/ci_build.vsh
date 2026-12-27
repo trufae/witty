@@ -24,7 +24,7 @@ fn main() {
 	mut pass_args := args[1..].clone()
 	release_tag := getenv_opt('RELEASE_TAG') or { '' }
 	if release_tag != '' {
-		// Optimized FastC panics on terminal input on both Linux architectures.
+		// Release builds default to the C backend on Linux for portable ReleaseFast output.
 		runner_os := getenv_opt('RUNNER_OS') or { '' }
 		is_linux_runner := if runner_os != '' {
 			runner_os == 'Linux'
@@ -35,7 +35,7 @@ fn main() {
 				false
 			}
 		}
-		if is_linux_runner {
+		if is_linux_runner && (getenv_opt('WITTY_BACKEND') or { '' }) == '' {
 			setenv('WITTY_BACKEND', 'c', true)
 		}
 		version := if release_tag.starts_with('v') { release_tag[1..] } else { release_tag }

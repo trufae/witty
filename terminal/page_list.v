@@ -2387,10 +2387,11 @@ pub enum PageViewport as u8 {
 
 pub struct Pin {
 pub mut:
-	node    &PageNode = unsafe { nil }
-	y       u16  // Row index within the page
-	x       u16  // Column index within the row
-	garbage bool // Set true if tracked pin was pruned
+	node     &PageNode = unsafe { nil }
+	y        u16  // Row index within the page
+	x        u16  // Column index within the row
+	garbage  bool // Set true if tracked pin was pruned
+	node_gen u64
 }
 
 // Selects which part of a pin's row is returned by cells. The left and
@@ -2404,6 +2405,8 @@ pub enum PinCellSubset as u8 {
 // Returns the row and cell at this pin's position.
 pub fn (self Pin) row_and_cell() RowAndCell {
 	assert !isnil(self.node)
+	mut n := unsafe { self.node }
+	n.ensure_warm()
 	assert self.y < self.node.data.size.rows
 	assert self.x < self.node.data.size.cols
 	row := unsafe { &self.node.data.rows[int(self.y)] }
@@ -2427,6 +2430,8 @@ pub fn (self Pin) cells(subset PinCellSubset) []CellData {
 // Returns the extra codepoints for a grapheme cell. The cell's first
 // codepoint remains stored directly on the cell and is not returned here.
 pub fn (self Pin) grapheme(cell &CellData) ?[]u32 {
+	mut n := unsafe { self.node }
+	n.ensure_warm()
 	return self.node.data.lookup_grapheme(cell)
 }
 
@@ -2435,6 +2440,8 @@ pub fn (self Pin) style(cell &CellData) CellStyle {
 	if cell.style_id == default_style_id {
 		return CellStyle{}
 	}
+	mut n := unsafe { self.node }
+	n.ensure_warm()
 	return self.node.data.styles.get(cell.style_id)
 }
 
@@ -2450,11 +2457,17 @@ pub fn (self Pin) cell_data() &CellData {
 
 // Returns true if the row at this pin is dirty.
 pub fn (self Pin) is_dirty() bool {
+	if !isnil(self.node.cold) && self.node.data.rows.len == 0 {
+		return self.node.data.dirty || unsafe { self.node.cold.dirty }
+	}
 	return self.node.data.dirty || self.node.data.rows[int(self.y)].header.dirty
 }
 
 // Mark the row at this pin as dirty.
 pub fn (self Pin) mark_dirty() {
+	mut n := unsafe { self.node }
+	n.ensure_warm()
+	n.mark_warm_dirty()
 	unsafe {
 		self.node.data.rows[int(self.y)].header.dirty = true
 	}
@@ -2468,7 +2481,7 @@ pub fn (self Pin) eql(other Pin) bool {
 }
 
 // Returns true if self is before other in the linked list.
-// This is O(N) - must traverse the linked list.
+// Uses O(1) row_offset comparison when both pins belong to the same indexed list.
 pub fn (self Pin) before(other Pin) bool {
 	p := voidptr(self.node)
 	q := voidptr(other.node)
@@ -2480,6 +2493,11 @@ pub fn (self Pin) before(other Pin) bool {
 			return self.x < other.x
 		}
 		return false
+	}
+	if !isnil(self.node) && !isnil(other.node) && self.node.list_id != 0
+		&& self.node.list_id == other.node.list_id && !self.node.offset_stale
+		&& !other.node.offset_stale {
+		return self.node.row_offset < other.node.row_offset
 	}
 	// Traverse forward from self to see if we find other
 	mut node := self.node.next
@@ -2659,9 +2677,10 @@ pub fn (self Pin) down_overflow(n uint) DownOverflowResult {
 	if rem <= avail {
 		return DownOverflowOffset{
 			pin: Pin{
-				node: node
-				y:    u16(y + rem)
-				x:    self.x
+				node:     node
+				y:        u16(y + rem)
+				x:        self.x
+				node_gen: node.gen
 			}
 		}
 	}
@@ -2674,9 +2693,10 @@ pub fn (self Pin) down_overflow(n uint) DownOverflowResult {
 		nd := next or {
 			return DownOverflowOverflow{
 				end:       Pin{
-					node: last_node
-					y:    u16(last_node.data.size.rows - 1)
-					x:    self.x
+					node:     last_node
+					y:        u16(last_node.data.size.rows - 1)
+					x:        self.x
+					node_gen: last_node.gen
 				}
 				remaining: rem
 			}
@@ -2684,9 +2704,10 @@ pub fn (self Pin) down_overflow(n uint) DownOverflowResult {
 		if rem <= uint(nd.data.size.rows) {
 			return DownOverflowOffset{
 				pin: Pin{
-					node: nd
-					y:    u16(rem - 1)
-					x:    self.x
+					node:     nd
+					y:        u16(rem - 1)
+					x:        self.x
+					node_gen: nd.gen
 				}
 			}
 		}
@@ -2699,9 +2720,10 @@ pub fn (self Pin) down_overflow(n uint) DownOverflowResult {
 	// unreachable
 	return DownOverflowOverflow{
 		end:       Pin{
-			node: last_node
-			y:    u16(last_node.data.size.rows - 1)
-			x:    self.x
+			node:     last_node
+			y:        u16(last_node.data.size.rows - 1)
+			x:        self.x
+			node_gen: last_node.gen
 		}
 		remaining: rem
 	}
@@ -2730,9 +2752,10 @@ pub fn (self Pin) up_overflow(n uint) UpOverflowResult {
 	if rem <= y {
 		return UpOverflowOffset{
 			pin: Pin{
-				node: self.node
-				y:    u16(y - rem)
-				x:    self.x
+				node:     self.node
+				y:        u16(y - rem)
+				x:        self.x
+				node_gen: self.node.gen
 			}
 		}
 	}
@@ -2745,9 +2768,10 @@ pub fn (self Pin) up_overflow(n uint) UpOverflowResult {
 		nd := prev or {
 			return UpOverflowOverflow{
 				end:       Pin{
-					node: first_node
-					y:    0
-					x:    self.x
+					node:     first_node
+					y:        0
+					x:        self.x
+					node_gen: first_node.gen
 				}
 				remaining: rem
 			}
@@ -2755,9 +2779,10 @@ pub fn (self Pin) up_overflow(n uint) UpOverflowResult {
 		if rem <= uint(nd.data.size.rows) {
 			return UpOverflowOffset{
 				pin: Pin{
-					node: nd
-					y:    u16(uint(nd.data.size.rows) - rem)
-					x:    self.x
+					node:     nd
+					y:        u16(uint(nd.data.size.rows) - rem)
+					x:        self.x
+					node_gen: nd.gen
 				}
 			}
 		}
@@ -2769,9 +2794,10 @@ pub fn (self Pin) up_overflow(n uint) UpOverflowResult {
 	}
 	return UpOverflowOverflow{
 		end:       Pin{
-			node: first_node
-			y:    0
-			x:    self.x
+			node:     first_node
+			y:        0
+			x:        self.x
+			node_gen: first_node.gen
 		}
 		remaining: rem
 	}
@@ -2879,20 +2905,20 @@ pub fn (self &PageCell) style() CellStyle {
 // Traverses backward through the page list to compute the absolute y
 // coordinate from the top of the entire page list.
 pub fn (self &PageCell) screen_point() Point {
-	mut y := self.row_idx
+	mut y := u32(self.row_idx)
 
 	// Traverse backward through the linked list to accumulate rows
 	// from all preceding pages.
 	mut prev := self.node.prev
 	for {
 		nd := prev or { break }
-		y += nd.data.size.rows
+		y += u32(nd.data.size.rows)
 		prev = nd.prev
 	}
 
 	return Point.new(.screen, Coordinate{
 		x: self.col_idx
-		y: u32(y)
+		y: y
 	})
 }
 
@@ -3060,6 +3086,8 @@ pub:
 
 // Return the rows represented by this contiguous page chunk.
 pub fn (self PageChunk) rows() []RowData {
+	mut n := unsafe { self.node }
+	n.ensure_warm()
 	return self.node.data.rows[int(self.start)..int(self.end)]
 }
 
@@ -3083,6 +3111,13 @@ pub fn (self PageChunk) overlaps(other PageChunk) bool {
 }
 
 pub fn (mut self PageIterator) next() ?PageChunk {
+	ch := self.next_raw() or { return none }
+	mut n := unsafe { ch.node }
+	n.ensure_warm()
+	return ch
+}
+
+fn (mut self PageIterator) next_raw() ?PageChunk {
 	return match self.direction {
 		.right_down { self.next_down() }
 		.left_up { self.next_up() }
@@ -3102,9 +3137,10 @@ fn (mut self PageIterator) next_down() ?PageChunk {
 			// Consume entire page from start
 			self.row = if next := node.next {
 				Pin{
-					node: next
-					y:    0
-					x:    0
+					node:     next
+					y:        0
+					x:        0
+					node_gen: next.gen
 				}
 			} else {
 				none
@@ -3151,9 +3187,10 @@ fn (mut self PageIterator) next_down() ?PageChunk {
 			// Different page, consume to end
 			self.row = if next := node.next {
 				Pin{
-					node: next
-					y:    0
-					x:    0
+					node:     next
+					y:        0
+					x:        0
+					node_gen: next.gen
 				}
 			} else {
 				none
@@ -3177,9 +3214,10 @@ fn (mut self PageIterator) next_up() ?PageChunk {
 		PageIteratorLimitNone {
 			self.row = if prev := node.prev {
 				Pin{
-					node: prev
-					y:    u16(prev.data.size.rows - 1)
-					x:    0
+					node:     prev
+					y:        u16(prev.data.size.rows - 1)
+					x:        0
+					node_gen: prev.gen
 				}
 			} else {
 				none
@@ -3224,9 +3262,10 @@ fn (mut self PageIterator) next_up() ?PageChunk {
 			}
 			self.row = if prev := node.prev {
 				Pin{
-					node: prev
-					y:    u16(prev.data.size.rows - 1)
-					x:    0
+					node:     prev
+					y:        u16(prev.data.size.rows - 1)
+					x:        0
+					node_gen: prev.gen
 				}
 			} else {
 				none
@@ -3252,9 +3291,10 @@ pub mut:
 pub fn (mut self RowIterator) next() ?Pin {
 	ch := self.chunk or { return none }
 	result := Pin{
-		node: ch.node
-		y:    self.offset
-		x:    0
+		node:     ch.node
+		y:        self.offset
+		x:        0
+		node_gen: ch.node.gen
 	}
 
 	match self.page_it.direction {
@@ -3459,15 +3499,32 @@ pub mut:
 	page_serial     u64
 	page_serial_min u64
 
-	// Logical Zig backing-allocation byte size.
-	page_size uint
+	// Logical backing-allocation byte size (hot_bytes + cold_bytes).
+	page_size  uint
+	hot_bytes  uint
+	cold_bytes uint
 
-	// Max size for scrollback (0 = no scrollback).
+	// Max size for scrollback in bytes (0 = no scrollback).
 	explicit_max_size uint
 	min_max_size      uint
 
+	// Optional max line count cap (0 = unlimited by line count).
+	max_lines uint
+
 	// Total rows across all pages.
 	total_rows uint
+
+	// O(1)/O(log P) page indexing & tiering state.
+	list_id         u64
+	next_node_gen   u64 = 1
+	row_base        u64
+	row_end         u64
+	page_count      uint
+	structure_epoch u64
+	offsets_dirty   bool
+	page_index      []&PageNode
+	page_index_head int
+	cold_cache      &ColdWarmCache = unsafe { nil }
 
 	// Tracked pins that auto-update during modifications.
 	tracked_pins_storage []&Pin
@@ -3597,7 +3654,7 @@ pub fn PageList.init(cols u16, rows u16, max_size ?uint) !PageList {
 pub fn PageList.init_alloc(allocator lib_allocator.Allocator, page_allocator lib_allocator.Allocator, cols u16, rows u16, max_size ?uint) !PageList {
 	mut tw := page_list_init_tripwire()
 	tw.check(.init_memory_pool)!
-	mut pool := MemoryPool.init(allocator, page_allocator, 4)!
+	mut pool := MemoryPool.init(allocator, page_allocator, page_preheat)!
 	mut pool_ready := false
 	defer { if !pool_ready { pool.deinit() } }
 	tw.check(.init_pages)!
@@ -3612,31 +3669,109 @@ pub fn PageList.init_alloc(allocator lib_allocator.Allocator, page_allocator lib
 	defer { if !tracked_ready { tracked.deinit(pool.alloc) } }
 	tw.check(.viewport_pin_track)!
 	tracked.put_no_clobber(pool.alloc, viewport_pin)!
-	result := PageList{
+
+	cold_cache := ColdWarmCache.init(pool.pages.arena.child_allocator)
+	list_id := u64(voidptr(cold_cache))
+	mut next_gen := u64(1)
+	mut page_index := []&PageNode{cap: 16}
+	mut pcount := uint(0)
+	mut cur_row := u64(0)
+	mut cur := initial.pages.first
+	for {
+		mut n := cur or { break }
+		n.list_id = list_id
+		n.gen = next_gen
+		next_gen++
+		n.row_offset = cur_row
+		n.offset_stale = false
+		n.warm_cache = cold_cache
+		cur_row += u64(n.data.size.rows)
+		page_index << n
+		pcount++
+		cur = n.next
+	}
+
+	mut result := PageList{
 		pool: pool, cols: cols, rows: rows, pages: initial.pages,
 		page_serial: serial, page_serial_min: 0, page_size: initial.page_size,
+		hot_bytes: initial.page_size, cold_bytes: 0,
 		explicit_max_size: max_size or { max_usize }, min_max_size: min_max_size_calc(cols, rows),
 		total_rows: uint(rows), tracked_pins_set: tracked, tracked_pins_storage: tracked.keys,
-		viewport: .active, viewport_pin: viewport_pin, viewport_pin_row_offset: none
+		viewport: .active, viewport_pin: viewport_pin, viewport_pin_row_offset: none,
+		list_id: list_id, next_node_gen: next_gen, row_base: 0, row_end: cur_row, page_count: pcount,
+		page_index: page_index, page_index_head: 0, cold_cache: cold_cache,
 	}
+	result.bind_cold_cache()
 	pool_ready = true
 	tracked_ready = true
 	result.assert_integrity()
 	return result
 }
 
+pub fn (self &PageList) bind_cold_cache() {
+	if !isnil(self.cold_cache) {
+		unsafe {
+			mut c := self.cold_cache
+			c.pinned_node = if self.viewport == .pin {
+				voidptr(self.viewport_pin.node)
+			} else {
+				unsafe { nil }
+			}
+		}
+	}
+}
+
+fn (mut self PageList) clear_cold_storage() {
+	if !isnil(self.cold_cache) {
+		self.cold_cache.deinit()
+	}
+	mut cur := self.pages.first
+	for {
+		mut n := cur or { break }
+		cur = n.next
+		if !isnil(n.cold) {
+			_ = free_cold_data(mut n)
+		}
+		n.list_id = 0
+		n.warm_cache = unsafe { nil }
+	}
+	self.cold_bytes = 0
+}
+
 pub fn (mut self PageList) deinit() {
+	self.bind_cold_cache()
 	self.assert_integrity()
+	self.clear_cold_storage()
 	self.tracked_pins_set.deinit(self.pool.alloc)
 	cleanup_initial_pages(&self.pool, self.pages)
 	self.pool.deinit()
+	self.page_index = []
+	self.cold_cache = unsafe { nil }
 }
 
 pub fn (mut self PageList) reset() {
+	self.bind_cold_cache()
 	defer { self.assert_integrity() }
 	cap := initial_capacity(self.cols)
 	assert cap.rows > 0
 	page_count := (uint(self.rows) + uint(cap.rows) - 1) / uint(cap.rows)
+	if !isnil(self.cold_cache) {
+		for i in 0 .. cold_warm_cache_cap {
+			if !isnil(self.cold_cache.slots[i]) {
+				self.cold_cache.detach_page_memory(mut self.cold_cache.slots[i], i)
+				self.cold_cache.slots[i] = unsafe { nil }
+				self.cold_cache.lru[i] = 0
+			}
+		}
+	}
+	mut cur := self.pages.first
+	for {
+		mut n := cur or { break }
+		cur = n.next
+		if !isnil(n.cold) {
+			_ = free_cold_data(mut n)
+		}
+	}
 	cleanup_initial_pages(&self.pool, self.pages)
 	self.pool.pages.reset(lib_allocator.ArenaResetMode{kind: .retain_with_limit, limit: page_count * self.pool.pages.item_size})
 	self.pool.nodes.reset(lib_allocator.ArenaResetMode{kind: .retain_with_limit, limit: page_count * self.pool.nodes.raw.item_size})
@@ -3644,13 +3779,42 @@ pub fn (mut self PageList) reset() {
 	initial := init_pages(mut self.pool, &self.page_serial, self.cols, self.rows) or { panic('initPages failed') }
 	self.pages = initial.pages
 	self.page_size = initial.page_size
+	self.hot_bytes = initial.page_size
+	self.cold_bytes = 0
 	self.total_rows = uint(self.rows)
+	self.row_base = 0
+	self.row_end = u64(self.rows)
+	self.offsets_dirty = false
+	self.structure_epoch++
+	self.page_index.clear()
+	self.page_index_head = 0
+	mut pcount := uint(0)
+	mut cur_row := u64(0)
+	mut node_it := self.pages.first
+	for {
+		mut n := node_it or { break }
+		n.list_id = self.list_id
+		n.gen = self.next_node_gen
+		self.next_node_gen++
+		n.row_offset = cur_row
+		n.offset_stale = false
+		n.warm_cache = self.cold_cache
+		cur_row += u64(n.data.size.rows)
+		self.page_index << n
+		pcount++
+		node_it = n.next
+	}
+	self.page_count = pcount
+
 	first := self.pages.first or { panic('unreachable empty reset page list') }
 	for mut p in self.tracked_pins_storage {
 		p.node = first
 		p.x = 0
 		p.y = 0
 		p.garbage = true
+		if voidptr(p) != voidptr(self.viewport_pin) {
+			p.node_gen = first.gen
+		}
 	}
 	self.viewport_pin.garbage = false
 	self.viewport = .active
@@ -3701,6 +3865,163 @@ pub fn (self &PageList) max_size() uint {
 	return self.min_max_size
 }
 
+pub fn (self &PageList) cold_enabled() bool {
+	return self.max_size() > uint(8) * standard_page_size() || self.max_lines > 0
+}
+
+pub fn (self &PageList) memory_bytes() uint {
+	if !isnil(self.cold_cache) && self.cold_cache.cold_bytes_delta != 0 {
+		total := i64(self.page_size) + self.cold_cache.cold_bytes_delta
+		return if total > 0 { uint(total) } else { 0 }
+	}
+	return self.page_size
+}
+
+pub fn (self &PageList) bytes_per_line() f64 {
+	if self.total_rows == 0 {
+		return 0.0
+	}
+	return f64(self.memory_bytes()) / f64(self.total_rows)
+}
+
+fn (mut self PageList) sync_cold_bytes() {
+	if !isnil(self.cold_cache) && self.cold_cache.cold_bytes_delta != 0 {
+		delta := self.cold_cache.cold_bytes_delta
+		self.cold_cache.cold_bytes_delta = 0
+		new_cold := i64(self.cold_bytes) + delta
+		self.cold_bytes = if new_cold > 0 { uint(new_cold) } else { 0 }
+		self.page_size = self.hot_bytes + self.cold_bytes
+	}
+}
+
+pub fn (mut self PageList) set_max_lines(max_lines uint) {
+	self.bind_cold_cache()
+	self.sync_cold_bytes()
+	self.max_lines = max_lines
+	if max_lines > 0 {
+		eff := if max_lines > uint(self.rows) { max_lines } else { uint(self.rows) }
+		if self.total_rows > eff {
+			self.evict_oldest_rows(self.total_rows - eff, 0)
+		}
+	}
+	self.assert_integrity()
+}
+
+fn (mut self PageList) index_append(mut node PageNode) {
+	node.list_id = self.list_id
+	node.row_offset = self.row_end
+	node.offset_stale = false
+	node.warm_cache = self.cold_cache
+	self.row_end += u64(node.data.size.rows)
+	if !self.offsets_dirty {
+		self.page_index << unsafe { &node }
+	}
+	self.page_count += 1
+}
+
+fn (mut self PageList) index_pop_front() {
+	if self.page_count > 0 {
+		self.page_count -= 1
+	}
+	if !self.offsets_dirty && self.page_index_head < self.page_index.len {
+		self.page_index_head += 1
+		if self.page_index_head > 1024 && self.page_index_head * 2 >= self.page_index.len {
+			rem := self.page_index.len - self.page_index_head
+			for i in 0 .. rem {
+				self.page_index[i] = self.page_index[self.page_index_head + i]
+			}
+			self.page_index = self.page_index[..rem]
+			self.page_index_head = 0
+		}
+	}
+}
+
+fn (mut self PageList) rebuild_index() {
+	self.page_index.clear()
+	self.page_index_head = 0
+	mut cur_row := self.row_base
+	mut pcount := uint(0)
+	mut cur := self.pages.first
+	for {
+		mut n := cur or { break }
+		n.list_id = self.list_id
+		n.row_offset = cur_row
+		n.offset_stale = false
+		n.warm_cache = self.cold_cache
+		cur_row += u64(n.data.size.rows)
+		self.page_index << n
+		pcount++
+		cur = n.next
+	}
+	self.row_end = cur_row
+	self.page_count = pcount
+	self.offsets_dirty = false
+}
+
+fn (mut self PageList) sync_offsets_from(start_node &PageNode) {
+	mut cur_row := if prev := start_node.prev {
+		prev.row_offset + u64(prev.data.size.rows)
+	} else {
+		self.row_base
+	}
+	mut cur := ?&PageNode(unsafe { start_node })
+	for {
+		mut n := cur or { break }
+		n.list_id = self.list_id
+		n.row_offset = cur_row
+		n.offset_stale = false
+		n.warm_cache = self.cold_cache
+		cur_row += u64(n.data.size.rows)
+		cur = n.next
+	}
+	self.row_end = cur_row
+	self.offsets_dirty = true
+}
+
+fn (self &PageList) ensure_page_index() {
+	if self.offsets_dirty {
+		unsafe {
+			mut m := &PageList(voidptr(self))
+			m.rebuild_index()
+		}
+	}
+}
+
+struct PageRowHit {
+	node &PageNode
+	y    u16
+}
+
+fn (self &PageList) find_page_by_screen_row(y u64) ?PageRowHit {
+	if y >= u64(self.total_rows) {
+		return none
+	}
+	self.ensure_page_index()
+	target := self.row_base + y
+	mut lo := self.page_index_head
+	mut hi := self.page_index.len - 1
+	for lo <= hi {
+		mid := lo + (hi - lo) / 2
+		node := self.page_index[mid]
+		start := node.row_offset
+		end := start + u64(node.data.size.rows)
+		if target < start {
+			if mid == lo {
+				break
+			}
+			hi = mid - 1
+		} else if target >= end {
+			lo = mid + 1
+		} else {
+			return PageRowHit{
+				node: node
+				y:    u16(target - start)
+			}
+		}
+	}
+	return none
+}
+
 // ============================================================
 // Page creation / destruction
 // ============================================================
@@ -3714,32 +4035,316 @@ fn (mut self PageList) create_page(cap PageCapacity) !&PageNode {
 	assert layout.total_size <= uint(max_page_size)
 	mut buffer := unsafe { nil }
 	if pooled {
-		buffer = self.pool.pages.create()!
+		buffer = self.pool.pages.create() or {
+			// OOM-safe fallback: evict oldest scrollback and retry once.
+			if self.evict_oldest_page_for_oom() {
+				self.pool.pages.create()!
+			} else {
+				return err
+			}
+		}
 	} else {
 		buffer = self.pool.pages.arena.child_allocator.alloc_bytes(layout.total_size, page_pool_alignment_log(), 0)
-		if isnil(buffer) { return error('OutOfMemory') }
+		if isnil(buffer) {
+			for self.evict_oldest_page_for_oom() {
+				buffer = self.pool.pages.arena.child_allocator.alloc_bytes(layout.total_size,
+					page_pool_alignment_log(), 0)
+				if !isnil(buffer) {
+					break
+				}
+			}
+			if isnil(buffer) { return error('OutOfMemory') }
+		}
 	}
 	length := if pooled { standard_page_size() } else { layout.total_size }
 	if buildcfg.runtime_safety { unsafe { vmemset(buffer, 0, int(length)) } }
-	unsafe { *page = PageNode{data: Page.init_buf(OffsetBuf.init(&u8(buffer)), layout), serial: self.page_serial} }
+	unsafe {
+		*page = PageNode{
+			data:       Page.init_buf(OffsetBuf.init(&u8(buffer)), layout)
+			serial:     self.page_serial
+			gen:        self.next_node_gen
+			list_id:    self.list_id
+			warm_cache: self.cold_cache
+		}
+	}
 	page.data.memory = lib_allocator.borrowed_array[u8](buffer, int(length), int(length))
 	page.data.size.rows = 0
 	self.page_serial++
+	self.next_node_gen++
+	self.hot_bytes += length
 	self.page_size += length
 	ready = true
 	return page
 }
 
-fn (mut self PageList) destroy_node(node &PageNode) {
-	self.page_size -= uint(node.data.memory.len)
-	if uint(node.data.memory.len) <= standard_page_size() {
-		unsafe { vmemset(node.data.memory.data, 0, node.data.memory.len) }
-		self.pool.pages.destroy(node.data.memory.data)
-	} else {
-		self.pool.pages.arena.child_allocator.free_bytes(node.data.memory.data,
-			uint(node.data.memory.len), page_pool_alignment_log(), 0)
+fn (mut self PageList) create_page_from_buffer(cap PageCapacity, buffer &u8, length uint) !&PageNode {
+	mut empty_rows := []RowData{}
+	return self.create_page_from_buffer_with_rows(cap, buffer, length, mut empty_rows)
+}
+
+fn (mut self PageList) create_page_from_buffer_with_rows(cap PageCapacity, buffer &u8, length uint, mut rows []RowData) !&PageNode {
+	mut page := self.pool.nodes.create()!
+	layout := Page.layout(cap)
+	unsafe { vmemset(buffer, 0, int(length)) }
+	unsafe {
+		*page = PageNode{
+			data:       Page.init_buf_with_rows(OffsetBuf.init(buffer), layout, mut rows)
+			serial:     self.page_serial
+			gen:        self.next_node_gen
+			list_id:    self.list_id
+			warm_cache: self.cold_cache
+		}
 	}
+	page.data.memory = lib_allocator.borrowed_array[u8](buffer, int(length), int(length))
+	page.data.size.rows = 0
+	self.page_serial++
+	self.next_node_gen++
+	self.hot_bytes += length
+	self.page_size += length
+	return page
+}
+
+fn (mut self PageList) destroy_node(node &PageNode) {
+	self.sync_cold_bytes()
+	if !isnil(self.cold_cache) {
+		self.cold_cache.release_node(node)
+	}
+	if !isnil(node.cold) {
+		mut n := unsafe { node }
+		freed := free_cold_data(mut n)
+		self.cold_bytes -= freed
+		self.page_size -= freed
+	}
+	if !isnil(node.data.memory.data) {
+		mem_len := uint(node.data.memory.len)
+		self.hot_bytes -= mem_len
+		self.page_size -= mem_len
+		if mem_len <= standard_page_size() {
+			unsafe { vmemset(node.data.memory.data, 0, int(mem_len)) }
+			self.pool.pages.destroy(node.data.memory.data)
+		} else {
+			self.pool.pages.arena.child_allocator.free_bytes(node.data.memory.data,
+				mem_len, page_pool_alignment_log(), 0)
+		}
+	}
+	mut n := unsafe { node }
+	n.list_id = 0
+	n.gen = 0
+	n.offset_stale = true
+	n.warm_cache = unsafe { nil }
 	self.pool.nodes.destroy(node)
+}
+
+fn (self &PageList) hot_page_limit() uint {
+	ms := self.max_size()
+	if ms >= uint(128) * 1024 * 1024 {
+		return uint(hot_pages_limit)
+	}
+	budget_pages := ms / standard_page_size()
+	mut limit := budget_pages / 4
+	if limit < 4 {
+		limit = 4
+	} else if limit > uint(hot_pages_limit) {
+		limit = uint(hot_pages_limit)
+	}
+	return limit
+}
+
+fn (mut self PageList) try_archive_old_hot_page(needed_len uint) ?ArchiveHotResult {
+	hot_lim := self.hot_page_limit()
+	if isnil(self.cold_cache) || !self.cold_enabled() || self.page_count <= hot_lim {
+		return none
+	}
+	mut rows_from_end := uint(0)
+	mut cur := self.pages.last
+	mut hops := uint(0)
+	for {
+		n := cur or { return none }
+		rows_from_end += uint(n.data.size.rows)
+		if hops >= hot_lim {
+			if isnil(n.cold) && n.data.rows.len > 0 && n.data.size.rows > 0
+				&& rows_from_end - uint(n.data.size.rows) >= uint(self.rows) {
+				mut cand := unsafe { n }
+				old_mem_len := uint(cand.data.memory.len)
+				mut res := self.cold_cache.archive_hot_node(mut cand) or { return none }
+				self.hot_bytes -= old_mem_len
+				self.cold_bytes += cand.cold.blob_len
+				self.page_size = self.hot_bytes + self.cold_bytes
+				self.sync_cold_bytes()
+				self.structure_epoch++
+				if buf := res.recycled {
+					if needed_len <= standard_page_size() {
+						return res
+					}
+					unsafe { vmemset(buf, 0, int(old_mem_len)) }
+					self.pool.pages.destroy(buf)
+					res.recycled = none
+				}
+				return none
+			}
+			if !isnil(n.cold) {
+				return none
+			}
+		}
+		hops++
+		cur = n.prev
+	}
+	return none
+}
+
+fn (mut self PageList) evict_oldest_page_for_oom() bool {
+	first := self.pages.first or { return false }
+	last := self.pages.last or { return false }
+	if voidptr(first) == voidptr(last) {
+		return false
+	}
+	return self.pop_oldest_page(0)
+}
+
+fn (mut self PageList) pop_oldest_page(adding_rows uint) bool {
+	first := self.pages.first or { return false }
+	last := self.pages.last or { return false }
+	if voidptr(first) == voidptr(last) {
+		return false
+	}
+	pruned_rows := uint(first.data.size.rows)
+	if self.total_rows - pruned_rows + adding_rows < uint(self.rows) {
+		return false
+	}
+
+	mut pruned := self.pages.pop_first() or { return false }
+	self.total_rows -= pruned_rows
+	self.row_base += u64(pruned_rows)
+	self.index_pop_front()
+	self.structure_epoch++
+
+	if self.viewport == .pin {
+		if v := self.viewport_pin_row_offset {
+			if v < pruned_rows {
+				self.viewport = .top
+				self.viewport_pin_row_offset = none
+			} else {
+				self.viewport_pin_row_offset = v - pruned_rows
+			}
+		}
+	}
+
+	new_first := self.pages.first or { panic('pruning left the page list empty') }
+	for mut p in self.tracked_pins_storage {
+		if voidptr(p.node) == voidptr(pruned) {
+			p.node = new_first
+			p.y = 0
+			p.x = 0
+			p.garbage = true
+			if voidptr(p) != voidptr(self.viewport_pin) {
+				p.node_gen = new_first.gen
+			}
+		}
+	}
+	self.viewport_pin.garbage = false
+	self.page_serial_min = pruned.serial + 1
+	self.destroy_node(pruned)
+	return true
+}
+
+fn (mut self PageList) trim_head_rows(mut first PageNode, n uint) {
+	if n == 0 {
+		return
+	}
+	first.ensure_warm()
+	cols := first.data.size.cols
+	for i in 0 .. int(n) {
+		first.data.clear_cells(u16(i), 0, cols)
+	}
+	rem_rows := int(first.data.size.rows) - int(n)
+	if rem_rows > 0 {
+		if n == 1 {
+			mut rows_view := unsafe { first.data.rows[..int(first.data.size.rows)] }
+			rotate_row_views(mut rows_view, false)
+		} else {
+			for i in 0 .. rem_rows {
+				first.data.swap_rows(i, i + int(n))
+			}
+		}
+	}
+	first.data.size.rows -= u16(n)
+	first.row_offset += u64(n)
+	first.mark_warm_dirty()
+	self.row_base += u64(n)
+	self.total_rows -= n
+	self.structure_epoch++
+
+	if self.viewport == .pin {
+		if v := self.viewport_pin_row_offset {
+			if v < n {
+				self.viewport = .top
+				self.viewport_pin_row_offset = none
+			} else {
+				self.viewport_pin_row_offset = v - n
+			}
+		}
+	}
+
+	for mut p in self.tracked_pins_storage {
+		if voidptr(p.node) == voidptr(&first) {
+			if uint(p.y) < n {
+				p.y = 0
+				p.x = 0
+				p.garbage = true
+				if voidptr(p) == voidptr(self.viewport_pin) && self.viewport == .pin {
+					self.viewport = .top
+				}
+			} else {
+				p.y -= u16(n)
+			}
+		}
+	}
+	self.viewport_pin.garbage = false
+}
+
+fn (mut self PageList) evict_oldest_rows(count uint, adding_rows uint) {
+	mut rem := count
+	for rem > 0 {
+		mut first := self.pages.first or { break }
+		last := self.pages.last or { break }
+		first_rows := uint(first.data.size.rows)
+		if voidptr(first) != voidptr(last) && first_rows <= rem
+			&& self.total_rows - first_rows + adding_rows >= uint(self.rows) {
+			if !self.pop_oldest_page(adding_rows) {
+				break
+			}
+			rem -= first_rows
+			continue
+		}
+		max_avail := if self.total_rows + adding_rows > uint(self.rows) {
+			(self.total_rows + adding_rows) - uint(self.rows)
+		} else {
+			uint(0)
+		}
+		mut trim_n := if rem < first_rows { rem } else { first_rows - 1 }
+		if trim_n > max_avail {
+			trim_n = max_avail
+		}
+		if trim_n == 0 {
+			break
+		}
+		self.trim_head_rows(mut first, trim_n)
+		rem -= trim_n
+	}
+}
+
+fn (self &PageList) assert_grow_integrity(last_page &PageNode) {
+	if !buildcfg.slow_runtime_safety || self.pause_integrity_checks > 0 {
+		return
+	}
+	if self.page_count <= 4 && self.total_rows >= uint(self.rows) {
+		self.assert_integrity()
+		return
+	}
+	assert !self.viewport_pin.garbage
+	if last_page.data.size.rows == last_page.data.capacity.rows {
+		last_page.data.assert_integrity()
+	}
 }
 
 // V cannot compose Result and Option return types directly.
@@ -3754,92 +4359,168 @@ pub:
 
 // Grow the active area by one row. Returns the new node if one was allocated.
 pub fn (mut self PageList) grow() !PageNodeOption {
-	defer { self.assert_integrity() }
+	self.bind_cold_cache()
+	self.sync_cold_bytes()
+	if self.max_lines > 0 {
+		eff_max_lines := if self.max_lines > uint(self.rows) {
+			self.max_lines
+		} else {
+			uint(self.rows)
+		}
+		if self.total_rows >= eff_max_lines {
+			self.evict_oldest_rows((self.total_rows + 1) - eff_max_lines, 1)
+		}
+	}
+
 	// Fast path: last page has capacity
 	mut last_page := self.pages.last or { panic('page list has no last page') }
 	if last_page.data.capacity.rows > last_page.data.size.rows {
 		last_page.data.size.rows += 1
-		last_page.data.assert_integrity()
+		if self.pause_integrity_checks == 0 && (self.page_count <= 4
+			|| last_page.data.size.rows == last_page.data.capacity.rows) {
+			last_page.data.assert_integrity()
+		}
 		self.total_rows += 1
+		self.row_end += 1
+		self.assert_grow_integrity(last_page)
 		return PageNodeOption{}
 	}
 
 	// Need a new page
 	cap := initial_capacity(self.cols)
+	needed_len := page_backing_size(cap)
 
-	// Check if we need to prune for max size
-	first := self.pages.first or { panic('page list has no first page') }
-	last := self.pages.last or { panic('page list has no last page') }
-	if voidptr(first) != voidptr(last)
-		&& self.page_size + standard_page_size() > self.max_size() {
-		// Prune the first page
-		mut pruned := self.pages.pop_first() or { panic('page list has no first page') }
-
-		self.total_rows -= uint(pruned.data.size.rows)
-
-		// Check if pruning would violate minimum rows
-		if self.total_rows + 1 < uint(self.rows) {
-			// Can't prune, put it back
-			self.pages.prepend(pruned)
-			self.total_rows += uint(pruned.data.size.rows)
-		} else {
-			// Update viewport if needed
-			if self.viewport == .pin {
-				if v := self.viewport_pin_row_offset {
-					if v < uint(pruned.data.size.rows) {
-						self.viewport = .top
-					} else {
-						self.viewport_pin_row_offset = v - uint(pruned.data.size.rows)
-					}
-				}
+	// Tiered archiving: compress oldest hot page past hot window and reuse its buffer + rows view.
+	mut archived := self.try_archive_old_hot_page(needed_len)
+	mut recycled_buf := ?&u8(none)
+	mut recycled_rows := []RowData{}
+	if mut a := archived {
+		recycled_buf = a.recycled
+		recycled_rows = a.rows
+	}
+	mut recycled_used := false
+	defer {
+		if !recycled_used {
+			if buf := recycled_buf {
+				unsafe { vmemset(buf, 0, int(standard_page_size())) }
+				self.pool.pages.destroy(buf)
 			}
-
-			// Update tracked pins pointing to pruned page
-			new_first := self.pages.first or { panic('pruning left the page list empty') }
-			for mut p in self.tracked_pins_storage {
-				if voidptr(p.node) == voidptr(pruned) {
-					p.node = new_first
-					p.y = 0
-					p.x = 0
-					p.garbage = true
-				}
-			}
-			self.viewport_pin.garbage = false
-
-			old_backing_size := page_backing_size(pruned.data.capacity)
-			if old_backing_size <= standard_page_size() {
-				// Standard pages reuse the fixed-size pooled allocation.
-				pruned.data.capacity = cap
-				pruned.data.reinit()
-				pruned.data.size.rows = 1
-				self.page_serial_min = pruned.serial + 1
-				pruned.serial = self.page_serial
-				self.page_serial += 1
-				self.pages.append(pruned)
-				self.total_rows += 1
-				pruned.data.assert_integrity()
-
-				return PageNodeOption{ node: pruned }
-			}
-
-			// A non-standard page cannot enter Ghostty's fixed-size pool. Its
-			// backing is released and the standard page below is newly allocated.
-			self.destroy_node(pruned)
 		}
 	}
 
-	// Allocate new page
-	mut new_node := self.create_page(cap)!
+	// Check if we need to prune for max size
+	if self.cold_enabled() {
+		for {
+			first := self.pages.first or { break }
+			last := self.pages.last or { break }
+			if voidptr(first) == voidptr(last) || self.page_size + needed_len <= self.max_size() {
+				break
+			}
+			if !self.pop_oldest_page(1) {
+				break
+			}
+		}
+	} else {
+		first := self.pages.first or { panic('page list has no first page') }
+		last := self.pages.last or { panic('page list has no last page') }
+		if voidptr(first) != voidptr(last)
+			&& self.page_size + standard_page_size() > self.max_size() {
+			// Prune the first page
+			mut pruned := self.pages.pop_first() or { panic('page list has no first page') }
+			pruned_rows := uint(pruned.data.size.rows)
+			self.total_rows -= pruned_rows
+
+			// Check if pruning would violate minimum rows
+			if self.total_rows + 1 < uint(self.rows) {
+				// Can't prune, put it back
+				self.pages.prepend(pruned)
+				self.total_rows += pruned_rows
+			} else {
+				self.row_base += u64(pruned_rows)
+				self.index_pop_front()
+				self.structure_epoch++
+				// Update viewport if needed
+				if self.viewport == .pin {
+					if v := self.viewport_pin_row_offset {
+						if v < pruned_rows {
+							self.viewport = .top
+						} else {
+							self.viewport_pin_row_offset = v - pruned_rows
+						}
+					} else if voidptr(self.viewport_pin.node) == voidptr(pruned) {
+						self.viewport = .top
+					}
+				}
+
+				// Update tracked pins pointing to pruned page
+				new_first := self.pages.first or { panic('pruning left the page list empty') }
+				for mut p in self.tracked_pins_storage {
+					if voidptr(p.node) == voidptr(pruned) {
+						p.node = new_first
+						p.y = 0
+						p.x = 0
+						p.garbage = true
+						if voidptr(p) != voidptr(self.viewport_pin) {
+							p.node_gen = new_first.gen
+						}
+					}
+				}
+				self.viewport_pin.garbage = false
+
+				old_backing_size := page_backing_size(pruned.data.capacity)
+				if isnil(pruned.cold) && !isnil(pruned.data.memory.data)
+					&& old_backing_size <= standard_page_size() {
+					// Standard pages reuse the fixed-size pooled allocation.
+					pruned.data.capacity = cap
+					pruned.data.reinit()
+					pruned.data.size.rows = 1
+					self.page_serial_min = pruned.serial + 1
+					pruned.serial = self.page_serial
+					self.page_serial += 1
+					pruned.gen = self.next_node_gen
+					self.next_node_gen += 1
+					self.pages.append(pruned)
+					self.total_rows += 1
+					self.index_append(mut pruned)
+					pruned.data.assert_integrity()
+					self.assert_grow_integrity(pruned)
+
+					return PageNodeOption{ node: pruned }
+				}
+
+				// A non-standard page cannot enter Ghostty's fixed-size pool. Its
+				// backing is released and the standard page below is newly allocated.
+				self.destroy_node(pruned)
+			}
+		}
+	}
+
+	// Allocate new page (reusing recycled buffer + rows view when available)
+	mut new_node := &PageNode(unsafe { nil })
+	if buf := recycled_buf {
+		new_node = self.create_page_from_buffer_with_rows(cap, buf, standard_page_size(),
+			mut recycled_rows)!
+		recycled_used = true
+	} else {
+		new_node = self.create_page(cap)!
+	}
 	new_node.data.size.rows = 1
 	self.pages.append(new_node)
 	self.total_rows += 1
+	self.index_append(mut new_node)
 	new_node.data.assert_integrity()
+	self.assert_grow_integrity(new_node)
 
 	return PageNodeOption{ node: new_node }
 }
 
 // Grow by n rows (convenience for tests).
 pub fn (mut self PageList) grow_rows(n uint) ! {
+	self.pause_integrity_checks(true)
+	defer {
+		self.pause_integrity_checks(false)
+		self.assert_integrity()
+	}
 	for _ in 0 .. n {
 		_ = self.grow()!
 	}
@@ -3854,9 +4535,10 @@ pub fn (self &PageList) get_top_left(tag PointTag) Pin {
 		.screen, .history {
 			node := self.pages.first or { panic('page list has no first page') }
 			return Pin{
-				node: node
-				y:    0
-				x:    0
+				node:     node
+				y:        0
+				x:        0
+				node_gen: node.gen
 			}
 		}
 		.viewport {
@@ -3874,9 +4556,10 @@ pub fn (self &PageList) get_top_left(tag PointTag) Pin {
 				n := node or { break }
 				if uint(n.data.size.rows) >= rem {
 					return Pin{
-						node: n
-						y:    u16(uint(n.data.size.rows) - rem)
-						x:    0
+						node:     n
+						y:        u16(uint(n.data.size.rows) - rem)
+						x:        0
+						node_gen: n.gen
 					}
 				}
 				rem -= uint(n.data.size.rows)
@@ -3892,9 +4575,10 @@ pub fn (self &PageList) get_bottom_right(tag PointTag) ?Pin {
 		.screen, .active {
 			last := self.pages.last or { panic('page list has no last page') }
 			return Pin{
-				node: last
-				y:    u16(last.data.size.rows - 1)
-				x:    last.data.size.cols - 1
+				node:     last
+				y:        u16(last.data.size.rows - 1)
+				x:        last.data.size.cols - 1
+				node_gen: last.gen
 			}
 		}
 		.viewport {
@@ -3903,18 +4587,20 @@ pub fn (self &PageList) get_bottom_right(tag PointTag) ?Pin {
 				panic('viewport has fewer rows than the active area')
 			}
 			return Pin{
-				node: p.node
-				y:    p.y
-				x:    p.node.data.size.cols - 1
+				node:     p.node
+				y:        p.y
+				x:        p.node.data.size.cols - 1
+				node_gen: p.node.gen
 			}
 		}
 		.history {
 			active_tl := self.get_top_left(.active)
 			p := active_tl.up(1) or { return none }
 			return Pin{
-				node: p.node
-				y:    p.y
-				x:    p.node.data.size.cols - 1
+				node:     p.node
+				y:        p.y
+				x:        p.node.data.size.cols - 1
+				node_gen: p.node.gen
 			}
 		}
 	}
@@ -3923,10 +4609,22 @@ pub fn (self &PageList) get_bottom_right(tag PointTag) ?Pin {
 // Return the untracked page pin for a tagged point. The coordinate is
 // relative to the point's active, viewport, screen, or history origin.
 pub fn (self &PageList) pin(point Point) ?Pin {
+	self.bind_cold_cache()
 	if u32(point.coord().x) >= u32(self.cols) {
 		return none
 	}
-	mut result := self.get_top_left(point.tag()).down(uint(point.coord().y)) or { return none }
+	tag := point.tag()
+	y := uint(point.coord().y)
+	if tag == .screen || tag == .history || (tag == .viewport && self.viewport == .top) {
+		hit := self.find_page_by_screen_row(u64(y)) or { return none }
+		return Pin{
+			node:     hit.node
+			y:        hit.y
+			x:        point.coord().x
+			node_gen: hit.node.gen
+		}
+	}
+	mut result := self.get_top_left(tag).down(y) or { return none }
 	result.x = point.coord().x
 	return result
 }
@@ -3943,7 +4641,8 @@ pub fn (self &PageList) diagram() !string {
 
 	mut current := self.pages.first
 	for {
-		node := current or { break }
+		mut node := current or { break }
+		node.ensure_warm()
 		cols = uint(node.data.size.cols)
 		mut skipped := false
 		for y in 0 .. int(node.data.size.rows) {
@@ -4195,7 +4894,11 @@ pub fn (mut self PageList) track_pin(p Pin) !&Pin {
 	mut tracked := self.pool.pins.create()!
 	mut ready := false
 	defer { if !ready { self.pool.pins.destroy(tracked) } }
-	unsafe { *tracked = p }
+	mut init_pin := p
+	if init_pin.node_gen == 0 && !isnil(init_pin.node) {
+		init_pin.node_gen = init_pin.node.gen
+	}
+	unsafe { *tracked = init_pin }
 	self.tracked_pins_set.put_no_clobber(self.pool.alloc, tracked)!
 	self.tracked_pins_storage = self.tracked_pins_set.keys
 	ready = true
@@ -4221,10 +4924,23 @@ pub fn (self &PageList) tracked_pins() []&Pin {
 
 // Returns true if pin points to a valid page in the list.
 pub fn (self &PageList) pin_is_valid(p Pin) bool {
+	if isnil(p.node) {
+		return false
+	}
+	if p.node_gen != 0 && p.node_gen != p.node.gen {
+		return false
+	}
+	if self.list_id != 0 && p.node.list_id == self.list_id && !p.node.offset_stale {
+		return p.node.serial >= self.page_serial_min && p.y < p.node.data.size.rows
+			&& p.x < p.node.data.size.cols
+	}
 	mut node := self.pages.first
 	for {
 		n := node or { return false }
 		if voidptr(n) == voidptr(p.node) {
+			if p.node_gen != 0 && p.node_gen != n.gen {
+				return false
+			}
 			return p.y < n.data.size.rows && p.x < n.data.size.cols
 		}
 		node = n.next
@@ -4234,6 +4950,63 @@ pub fn (self &PageList) pin_is_valid(p Pin) bool {
 
 // Convert a pin to a point in the given coordinate space.
 pub fn (self &PageList) point_from_pin(tag PointTag, p Pin) ?Point {
+	if isnil(p.node) {
+		return none
+	}
+	if p.node_gen != 0 && p.node_gen != p.node.gen {
+		return none
+	}
+	if !self.offsets_dirty && self.list_id != 0 && p.node.list_id == self.list_id
+		&& !p.node.offset_stale {
+		if p.node.serial < self.page_serial_min || p.y >= p.node.data.size.rows {
+			return none
+		}
+		screen_y := (p.node.row_offset - self.row_base) + u64(p.y)
+		match tag {
+			.screen, .history {
+				return Point.new(tag, Coordinate{
+					x: p.x
+					y: u32(screen_y)
+				})
+			}
+			.active {
+				active_start := u64(self.total_rows) - u64(self.rows)
+				if screen_y < active_start {
+					return none
+				}
+				return Point.new(.active, Coordinate{
+					x: p.x
+					y: u32(screen_y - active_start)
+				})
+			}
+			.viewport {
+				vp_start := match self.viewport {
+					.top {
+						u64(0)
+					}
+					.active {
+						u64(self.total_rows) - u64(self.rows)
+					}
+					.pin {
+						if self.viewport_pin.node.list_id == self.list_id
+							&& !self.viewport_pin.node.offset_stale {
+							(self.viewport_pin.node.row_offset - self.row_base) + u64(self.viewport_pin.y)
+						} else {
+							u64(unsafe { (&PageList(voidptr(self))).viewport_row_offset() })
+						}
+					}
+				}
+				if screen_y < vp_start {
+					return none
+				}
+				return Point.new(.viewport, Coordinate{
+					x: p.x
+					y: u32(screen_y - vp_start)
+				})
+			}
+		}
+	}
+
 	tl := self.get_top_left(tag)
 
 	tl_ptr := voidptr(tl.node)
@@ -4268,6 +5041,12 @@ pub fn (self &PageList) point_from_pin(tag PointTag, p Pin) ?Point {
 
 // Returns true if the pin is in the active area.
 pub fn (self &PageList) pin_is_active(p Pin) bool {
+	if !self.offsets_dirty && self.list_id != 0 && !isnil(p.node) && p.node.list_id == self.list_id
+		&& !p.node.offset_stale {
+		screen_y := (p.node.row_offset - self.row_base) + u64(p.y)
+		active_start := u64(self.total_rows) - u64(self.rows)
+		return screen_y >= active_start
+	}
 	active_tl := self.get_top_left(.active)
 	active_ptr := voidptr(active_tl.node)
 	p_ptr := voidptr(p.node)
@@ -4315,6 +5094,9 @@ pub fn (self &PageList) get_cell(point Point) ?PageCell {
 // ============================================================
 
 pub fn (self &PageList) total_pages() uint {
+	if self.page_count > 0 {
+		return self.page_count
+	}
 	mut count := uint(0)
 	mut node := self.pages.first
 	for {
@@ -4367,7 +5149,10 @@ pub fn (mut self PageList) scroll(behavior PageScroll) {
 				self.viewport = .top
 				return
 			}
-			unsafe { *self.viewport_pin = p }
+			unsafe {
+				*self.viewport_pin = p
+				self.viewport_pin.node_gen = 0
+			}
 			self.viewport = .pin
 			self.viewport_pin_row_offset = none
 		}
@@ -4396,50 +5181,14 @@ pub fn (mut self PageList) scroll(behavior PageScroll) {
 			self.viewport_pin_row_offset = n
 			self.viewport = .pin
 
-			midpoint := self.total_rows / 2
-			if n < midpoint {
-				if n > uint(max_u16) {
-					self.viewport = .active
-					return
-				}
-				mut rem := u16(n)
-				mut node := self.pages.first
-				for {
-					nd := node or { break }
-					if rem < nd.data.size.rows {
-						unsafe {
-							*self.viewport_pin = Pin{
-								node: nd
-								y:    rem
-							}
-						}
-						return
+			if hit := self.find_page_by_screen_row(u64(n)) {
+				unsafe {
+					*self.viewport_pin = Pin{
+						node: hit.node
+						y:    hit.y
 					}
-					rem -= nd.data.size.rows
-					node = nd.next
 				}
-			} else {
-				distance := self.total_rows - n
-				if distance > uint(max_u16) {
-					self.viewport = .active
-					return
-				}
-				mut rem := u16(distance)
-				mut node := self.pages.last
-				for {
-					nd := node or { break }
-					if rem <= nd.data.size.rows {
-						unsafe {
-							*self.viewport_pin = Pin{
-								node: nd
-								y:    nd.data.size.rows - rem
-							}
-						}
-						return
-					}
-					rem -= nd.data.size.rows
-					node = nd.prev
-				}
+				return
 			}
 			self.viewport = .active
 		}
@@ -4466,7 +5215,10 @@ pub fn (mut self PageList) scroll(behavior PageScroll) {
 						result := self.viewport_pin.up_overflow(abs_delta)
 						match result {
 							UpOverflowOffset {
-								unsafe { *self.viewport_pin = result.pin }
+								unsafe {
+									*self.viewport_pin = result.pin
+									self.viewport_pin.node_gen = 0
+								}
 								if v := self.viewport_pin_row_offset {
 									self.viewport_pin_row_offset = v - uint(abs_delta)
 								}
@@ -4485,7 +5237,10 @@ pub fn (mut self PageList) scroll(behavior PageScroll) {
 								if self.pin_is_active(result.pin) {
 									self.viewport = .active
 								} else {
-									unsafe { *self.viewport_pin = result.pin }
+									unsafe {
+										*self.viewport_pin = result.pin
+										self.viewport_pin.node_gen = 0
+									}
 									if v := self.viewport_pin_row_offset {
 										self.viewport_pin_row_offset = v + uint(abs_delta)
 									}
@@ -4534,7 +5289,10 @@ pub fn (mut self PageList) scroll(behavior PageScroll) {
 				self.viewport = .top
 				return
 			}
-			unsafe { *self.viewport_pin = p }
+			unsafe {
+				*self.viewport_pin = p
+				self.viewport_pin.node_gen = 0
+			}
 			self.viewport = .pin
 			self.viewport_pin_row_offset = none
 		}
@@ -4571,7 +5329,10 @@ fn (mut self PageList) scroll_prompt(delta int) {
 		if self.pin_is_active(p) {
 			self.viewport = .active
 		} else {
-			unsafe { *self.viewport_pin = p }
+			unsafe {
+				*self.viewport_pin = p
+				self.viewport_pin.node_gen = 0
+			}
 			self.viewport = .pin
 			self.viewport_pin_row_offset = none
 		}
@@ -4584,6 +5345,7 @@ fn (mut self PageList) scroll_prompt(delta int) {
 
 // Scroll written content into scrollback. Does not update viewport.
 pub fn (mut self PageList) scroll_clear() ! {
+	self.bind_cold_cache()
 	defer { self.assert_integrity() }
 
 	mut page := self.pages.last or { panic('page list has no last page') }
@@ -4591,6 +5353,7 @@ pub fn (mut self PageList) scroll_clear() ! {
 	mut non_empty := uint(0)
 	mut done := false
 	for {
+		page.ensure_warm()
 		for i in 0 .. int(page.data.size.rows) {
 			reverse_i := int(page.data.size.rows) - i - 1
 			row := page.data.rows[reverse_i]
@@ -4660,6 +5423,13 @@ fn (mut self PageList) viewport_row_offset() uint {
 				return v
 			}
 
+			if !self.offsets_dirty && self.list_id != 0 && self.viewport_pin.node.list_id == self.list_id
+				&& !self.viewport_pin.node.offset_stale {
+				top_offset := uint((self.viewport_pin.node.row_offset - self.row_base) + u64(self.viewport_pin.y))
+				self.viewport_pin_row_offset = top_offset
+				return top_offset
+			}
+
 			mut offset := uint(0)
 			mut node := self.pages.last
 			for {
@@ -4685,10 +5455,14 @@ fn (mut self PageList) viewport_row_offset() uint {
 
 // Erase a single row, shifting subsequent rows up.
 pub fn (mut self PageList) erase_row(point Point) ! {
+	self.bind_cold_cache()
 	defer { self.assert_integrity() }
 	pn := self.pin(point) or { panic('erase row point is outside the page list') }
 
 	mut node := pn.node
+	node.ensure_warm()
+	node.mark_warm_dirty()
+	self.structure_epoch++
 
 	// In order to move the following rows up we rotate the rows array by 1.
 	// The rotate operation turns e.g. [ 0 1 2 3 ] in to [ 1 2 3 0 ], which
@@ -4717,22 +5491,13 @@ pub fn (mut self PageList) erase_row(point Point) ! {
 	// rows up by 1 as well.
 	for {
 		mut next := node.next or { break }
+		next.ensure_warm()
+		next.mark_warm_dirty()
 
 		// We take the top row of the page and clone it in to the bottom
 		// row of the previous page, which gets rid of the top row that was
 		// rotated down in the previous page, and accounts for the row in
 		// this page that will be rotated down as well.
-		//
-		//  rotate -> clone --> rotate -> result
-		//    0 -.      1         1         1
-		//    1  |      2         2         2
-		//    2  |      3         3         3
-		//    3 <'      0 <.      4         4
-		//   ---       --- |     ---       ---  <- page boundary
-		//    4         4 -'      4 -.      5
-		//    5         5         5  |      6
-		//    6         6         6  |      7
-		//    7         7         7 <'      4
 		node.data.clone_row_from(&next.data, node.data.size.rows - 1, 0)!
 
 		node = next
@@ -4753,6 +5518,9 @@ pub fn (mut self PageList) erase_row(point Point) ! {
 			if p.y == 0 {
 				p.node = node.prev or { panic('page after the erased row has no previous page') }
 				p.y = p.node.data.size.rows - 1
+				if voidptr(p) != voidptr(self.viewport_pin) {
+					p.node_gen = p.node.gen
+				}
 				continue
 			}
 			p.y -= 1
@@ -4769,13 +5537,16 @@ pub fn (mut self PageList) erase_row(point Point) ! {
 
 // Erase a range of rows from tl to bl (inclusive).
 pub fn (mut self PageList) erase_rows(tl Point, bl ?Point) {
+	self.bind_cold_cache()
 	defer { self.assert_integrity() }
 
 	// Count rows to erase
 	mut erased := uint(0)
 	mut it := self.page_iterator(.right_down, tl, bl)
+	mut first_modified := ?&PageNode(none)
+	mut had_full_page_erase := false
 	for {
-		chunk := it.next() or { break }
+		chunk := it.next_raw() or { break }
 
 		if chunk.full_page() {
 			// A rare special case is that we're deleting everything in
@@ -4783,16 +5554,32 @@ pub fn (mut self PageList) erase_rows(tl Point, bl ?Point) {
 			// page so to handle this we reinit this page, set it to zero
 			// size which will let us grow our active area back.
 			if chunk.node.next == none && chunk.node.prev == none {
+				mut cnode := unsafe { chunk.node }
+				cnode.ensure_warm()
+				if !isnil(cnode.cold) {
+					freed := free_cold_data(mut cnode)
+					self.cold_bytes -= freed
+					self.page_size -= freed
+				}
 				mut page := &chunk.node.data
 				erased += uint(page.size.rows)
 				page.reinit()
 				page.size.rows = 0
+				first_modified = chunk.node
 				break
 			}
 
 			erased += uint(chunk.node.data.size.rows)
 			self.erase_page(chunk.node)
+			had_full_page_erase = true
 			continue
+		}
+
+		mut cnode := unsafe { chunk.node }
+		cnode.ensure_warm()
+		cnode.mark_warm_dirty()
+		if first_modified == none {
+			first_modified = cnode
 		}
 
 		// We are modifying our chunk so make sure it is in a good state.
@@ -4836,6 +5623,12 @@ pub fn (mut self PageList) erase_rows(tl Point, bl ?Point) {
 	}
 
 	self.total_rows -= erased
+	if had_full_page_erase {
+		self.rebuild_index()
+	} else if fm := first_modified {
+		self.sync_offsets_from(fm)
+	}
+	self.structure_epoch++
 
 	// If we deleted active, we need to regrow because one of our invariants
 	// is that we always have full active space.
@@ -4858,13 +5651,15 @@ pub fn (mut self PageList) erase_rows(tl Point, bl ?Point) {
 
 // Split a page at the given pin, creating a new page for rows from pin.y onwards.
 pub fn (mut self PageList) split(p Pin) ! {
+	self.bind_cold_cache()
 	$if !prod {
 		assert self.pin_is_valid(p)
 	}
 
 	// Keep this separate from p because a tracked pin may alias an entry that
 	// is updated below.
-	original_node := p.node
+	mut original_node := unsafe { p.node }
+	original_node.ensure_warm()
 	mut page := unsafe { &original_node.data }
 	if page.size.rows <= 1 {
 		return error('OutOfSpace')
@@ -4875,7 +5670,7 @@ pub fn (mut self PageList) split(p Pin) ! {
 	defer { self.assert_integrity() }
 
 	// Create new page with same capacity
-	new_node := self.create_page(page.capacity)!
+	mut new_node := self.create_page(page.capacity)!
 	mut new_page := &new_node.data
 
 	y_start := p.y
@@ -4894,6 +5689,9 @@ pub fn (mut self PageList) split(p Pin) ! {
 		if voidptr(tp.node) == voidptr(original_node) && tp.y >= p.y {
 			tp.node = new_node
 			tp.y -= p.y
+			if voidptr(tp) != voidptr(self.viewport_pin) {
+				tp.node_gen = new_node.gen
+			}
 		}
 	}
 
@@ -4902,9 +5700,13 @@ pub fn (mut self PageList) split(p Pin) ! {
 		page.clear_cells(u16(i), 0, page.size.cols)
 	}
 	page.size.rows -= y_end - y_start
+	original_node.mark_warm_dirty()
 
 	// Insert after original
 	self.pages.insert_after(original_node, new_node)
+	self.page_count++
+	self.sync_offsets_from(original_node)
+	self.structure_epoch++
 }
 
 // ============================================================
@@ -4916,12 +5718,13 @@ pub fn (self &PageList) clone(opts PageCloneOpts) !PageList {
 }
 
 pub fn (self &PageList) clone_alloc(allocator lib_allocator.Allocator, opts PageCloneOpts) !PageList {
+	self.bind_cold_cache()
 	mut it := self.page_iterator(.right_down, opts.top, opts.bot)
 
 	mut count_it := it
 	mut page_count := uint(0)
-	for { _ := count_it.next() or { break }; page_count++ }
-	mut pool := MemoryPool.init(allocator, page_list_page_allocator(), page_count)!
+	for { _ := count_it.next_raw() or { break }; page_count++ }
+	mut pool := MemoryPool.init(allocator, page_list_page_allocator(), if page_count > 16 { uint(16) } else { page_count })!
 	mut pool_ready := false
 	defer { if !pool_ready { pool.deinit() } }
 	mut viewport_pin := pool.pins.create()!
@@ -4929,6 +5732,8 @@ pub fn (self &PageList) clone_alloc(allocator lib_allocator.Allocator, opts Page
 	mut tracked_ready := false
 	defer { if !tracked_ready { tracked.deinit(pool.alloc) } }
 	tracked.put_no_clobber(pool.alloc, viewport_pin)!
+	cold_cache := ColdWarmCache.init(pool.pages.arena.child_allocator)
+	list_id := u64(voidptr(cold_cache))
 	mut result := PageList{
 		pool: pool
 		tracked_pins_set: tracked
@@ -4940,18 +5745,24 @@ pub fn (self &PageList) clone_alloc(allocator lib_allocator.Allocator, opts Page
 		page_size:               0
 		explicit_max_size:       self.explicit_max_size
 		min_max_size:            self.min_max_size
+		max_lines:               self.max_lines
 		total_rows:              0
 		tracked_pins_storage:    tracked.keys
 		viewport:                .active
 		viewport_pin:            viewport_pin
 		viewport_pin_row_offset: none
+		list_id:                 list_id
+		next_node_gen:           1
+		cold_cache:              cold_cache
 	}
+	result.bind_cold_cache()
 
 	pool_ready = true
 	tracked_ready = true
 	mut result_ready := false
 	defer {
 		if !result_ready {
+			result.clear_cold_storage()
 			cleanup_initial_pages(&result.pool, result.pages)
 			result.tracked_pins_set.deinit(result.pool.alloc)
 			result.pool.deinit()
@@ -4959,7 +5770,23 @@ pub fn (self &PageList) clone_alloc(allocator lib_allocator.Allocator, opts Page
 	}
 	for {
 		chunk := it.next() or { break }
-		new_node := result.create_page(chunk.node.data.capacity)!
+		needed_len := page_backing_size(chunk.node.data.capacity)
+		mut archived := result.try_archive_old_hot_page(needed_len)
+		mut new_node := &PageNode(unsafe { nil })
+		if mut a := archived {
+			if buf := a.recycled {
+				new_node = result.create_page_from_buffer_with_rows(chunk.node.data.capacity,
+					buf, standard_page_size(), mut a.rows) or {
+					unsafe { vmemset(buf, 0, int(standard_page_size())) }
+					result.pool.pages.destroy(buf)
+					return err
+				}
+			} else {
+				new_node = result.create_page(chunk.node.data.capacity)!
+			}
+		} else {
+			new_node = result.create_page(chunk.node.data.capacity)!
+		}
 		mut new_page := &new_node.data
 		assert new_page.capacity.rows >= chunk.end - chunk.start
 		new_page.size.rows = chunk.end - chunk.start
@@ -4969,6 +5796,7 @@ pub fn (self &PageList) clone_alloc(allocator lib_allocator.Allocator, opts Page
 
 		result.pages.append(new_node)
 		result.total_rows += uint(new_page.size.rows)
+		result.index_append(mut new_node)
 		new_page.assert_integrity()
 
 		// Recreate every tracked pin that falls within this cloned chunk.
@@ -4980,10 +5808,11 @@ pub fn (self &PageList) clone_alloc(allocator lib_allocator.Allocator, opts Page
 				}
 				mut new_pin := result.pool.pins.create()!
 				unsafe { *new_pin = Pin{
-					node:    new_node
-					y:       old_pin.y - chunk.start
-					x:       old_pin.x
-					garbage: old_pin.garbage
+					node:     new_node
+					y:        old_pin.y - chunk.start
+					x:        old_pin.x
+					garbage:  old_pin.garbage
+					node_gen: new_node.gen
 				} }
 				unsafe {
 					mut remap := opts.tracked_pins
@@ -5094,9 +5923,22 @@ fn (mut self ReflowCursor) cursor_new_page(mut list PageList, cap PageCapacity) 
 	// reinitializing our cursor on the new page.
 	new_rows := self.new_rows
 
-	mut node := list.create_page(cap)!
+	needed_len := page_backing_size(cap)
+	mut archived := list.try_archive_old_hot_page(needed_len)
+	mut node := &PageNode(unsafe { nil })
+	if mut a := archived {
+		if buf := a.recycled {
+			node = list.create_page_from_buffer_with_rows(cap, buf, standard_page_size(),
+				mut a.rows)!
+		} else {
+			node = list.create_page(cap)!
+		}
+	} else {
+		node = list.create_page(cap)!
+	}
 	node.data.size.rows = 1
 	list.pages.insert_after(self.node, node)
+	list.index_append(mut node)
 
 	old := ReflowCursor.init(node)
 	self.x = old.x
@@ -5287,6 +6129,9 @@ fn (mut self ReflowCursor) reflow_row(mut list PageList, row Pin, cursor_pin &Pi
 			p.node = self.node
 			p.x = self.x
 			p.y = self.y
+			if voidptr(p) != voidptr(list.viewport_pin) {
+				p.node_gen = self.node.gen
+			}
 		}
 
 		result := self.write_cell(mut list, &cells[x], src_page) or {
@@ -5322,6 +6167,9 @@ fn (mut self ReflowCursor) reflow_row(mut list PageList, row Pin, cursor_pin &Pi
 					p.node = self.node
 					p.x = self.x
 					p.y = self.y
+					if voidptr(p) != voidptr(list.viewport_pin) {
+						p.node_gen = self.node.gen
+					}
 				}
 				x += 2
 			}
@@ -5584,6 +6432,9 @@ fn (mut self ReflowCursor) move_last_row_to_new_page(mut list PageList, cap Page
 		}
 		p.node = self.node
 		p.y = self.y
+		if voidptr(p) != voidptr(list.viewport_pin) {
+			p.node_gen = self.node.gen
+		}
 	}
 
 	// Clear the row from the old page and truncate it.
@@ -5594,6 +6445,10 @@ fn (mut self ReflowCursor) move_last_row_to_new_page(mut list PageList, cap Page
 	if old_page.size.rows == 0 {
 		list.pages.remove(old_node)
 		list.destroy_node(old_node)
+		if list.page_count > 0 {
+			list.page_count--
+		}
+		list.offsets_dirty = true
 	}
 
 	self.total_rows = old_total_rows
@@ -5694,10 +6549,18 @@ fn (mut self PageList) erase_page(node &PageNode) {
 			p.node = next
 			p.y = 0
 			p.x = 0
+			if voidptr(p) != voidptr(self.viewport_pin) {
+				p.node_gen = next.gen
+			}
 		}
 	}
 	self.pages.remove(node)
 	self.destroy_node(node)
+	if self.page_count > 0 {
+		self.page_count--
+	}
+	self.offsets_dirty = true
+	self.structure_epoch++
 }
 
 // This fixes up the viewport data when rows are removed from the PageList.
@@ -5743,7 +6606,10 @@ pub enum IncreaseCapacity as u8 {
 // page. The node replacement, pin fixup, and serial change mirror Ghostty's
 // increaseCapacity.
 pub fn (mut self PageList) increase_capacity(node &PageNode, adjustment ?IncreaseCapacity) !&PageNode {
+	self.bind_cold_cache()
 	defer { self.assert_integrity() }
+	mut src_node := unsafe { node }
+	src_node.ensure_warm()
 	page := &node.data
 	mut cap := page.capacity
 	if value := adjustment {
@@ -5807,12 +6673,17 @@ pub fn (mut self PageList) increase_capacity(node &PageNode, adjustment ?Increas
 	for mut pin in self.tracked_pins_storage {
 		if voidptr(pin.node) == voidptr(node) {
 			pin.node = new_node
+			if voidptr(pin) != voidptr(self.viewport_pin) {
+				pin.node_gen = new_node.gen
+			}
 		}
 	}
 
 	self.pages.insert_before(node, new_node)
 	self.pages.remove(node)
 	self.destroy_node(node)
+	self.sync_offsets_from(new_node)
+	self.structure_epoch++
 	new_page.assert_integrity()
 	return new_node
 }
@@ -5824,6 +6695,9 @@ pub fn (mut self PageList) increase_capacity(node &PageNode, adjustment ?Increas
 // The current design doesn't allow smaller-than-std pages, so if the node's
 // backing page is standard-size or smaller, no compaction occurs.
 pub fn (mut self PageList) compact(node &PageNode) !PageNodeOption {
+	self.bind_cold_cache()
+	mut src_node := unsafe { node }
+	src_node.ensure_warm()
 	mut page := &node.data
 	assert page.size.rows > 0
 
@@ -5857,6 +6731,9 @@ pub fn (mut self PageList) compact(node &PageNode) !PageNodeOption {
 	for mut p in self.tracked_pins_storage {
 		if voidptr(p.node) == voidptr(node) {
 			p.node = new_node
+			if voidptr(p) != voidptr(self.viewport_pin) {
+				p.node_gen = new_node.gen
+			}
 		}
 	}
 
@@ -5864,6 +6741,8 @@ pub fn (mut self PageList) compact(node &PageNode) !PageNodeOption {
 	self.pages.insert_before(node, new_node)
 	self.pages.remove(node)
 	self.destroy_node(node)
+	self.sync_offsets_from(new_node)
+	self.structure_epoch++
 
 	return PageNodeOption{ node: new_node }
 }
@@ -5874,6 +6753,7 @@ pub fn (mut self PageList) compact(node &PageNode) !PageNodeOption {
 // `limit` is exclusive of the erased row. A limit of 1 will erase the target
 // row and shift the row below into its position, leaving a blank row below.
 pub fn (mut self PageList) erase_row_bounded(point Point, limit uint) ! {
+	self.bind_cold_cache()
 	defer { self.assert_integrity() }
 
 	// This function has a lot of repeated code in it because it is a hot path.
@@ -5885,6 +6765,9 @@ pub fn (mut self PageList) erase_row_bounded(point Point, limit uint) ! {
 	pn := self.pin(point) or { panic('erase row point is outside the page list') }
 
 	mut node := pn.node
+	node.ensure_warm()
+	node.mark_warm_dirty()
+	self.structure_epoch++
 
 	// If the row limit is less than the remaining rows before the end of the
 	// page, then we clear the row, rotate it to the end of the boundary limit
@@ -5968,6 +6851,8 @@ pub fn (mut self PageList) erase_row_bounded(point Point, limit uint) ! {
 
 	for {
 		mut next := node.next or { break }
+		next.ensure_warm()
+		next.mark_warm_dirty()
 
 		node.data.clone_row_from(&next.data, node.data.size.rows - 1, 0)!
 
@@ -6009,6 +6894,9 @@ pub fn (mut self PageList) erase_row_bounded(point Point, limit uint) ! {
 				if p.y == 0 {
 					p.node = node.prev or { panic('page after the erased row has no previous page') }
 					p.y = p.node.data.size.rows - 1
+					if voidptr(p) != voidptr(self.viewport_pin) {
+						p.node_gen = p.node.gen
+					}
 					continue
 				}
 				p.y -= 1
@@ -6045,6 +6933,9 @@ pub fn (mut self PageList) erase_row_bounded(point Point, limit uint) ! {
 			if p.y == 0 {
 				p.node = node.prev or { panic('page after the erased row has no previous page') }
 				p.y = p.node.data.size.rows - 1
+				if voidptr(p) != voidptr(self.viewport_pin) {
+					p.node_gen = p.node.gen
+				}
 				continue
 			}
 			p.y -= 1
@@ -6061,6 +6952,7 @@ pub fn (mut self PageList) erase_row_bounded(point Point, limit uint) ! {
 // ============================================================
 
 pub fn (mut self PageList) resize(opts PageResizeOpts) ! {
+	self.bind_cold_cache()
 	defer { self.assert_integrity() }
 	$if !prod {
 		if cols := opts.cols {
@@ -6221,6 +7113,15 @@ fn (mut self PageList) resize_cols(cols u16, cursor ?PageResizeCursor) ! {
 	// in the list, but that's fine since we're gonna delete them anyway.
 	self.pages.first = first_rewritten_node
 	self.pages.last = first_rewritten_node
+	self.row_base = 0
+	self.row_end = 1
+	self.page_count = 1
+	self.offsets_dirty = false
+	self.page_index.clear()
+	self.page_index_head = 0
+	first_rewritten_node.row_offset = 0
+	first_rewritten_node.list_id = self.list_id
+	self.page_index << first_rewritten_node
 
 	// Reflow all our rows.
 	mut reflow_cursor := ReflowCursor.init(first_rewritten_node)
@@ -6238,6 +7139,7 @@ fn (mut self PageList) resize_cols(cols u16, cursor ?PageResizeCursor) ! {
 				orphan = node.next
 				self.destroy_node(node)
 			}
+			self.rebuild_index()
 			return err
 		}
 
@@ -6250,6 +7152,8 @@ fn (mut self PageList) resize_cols(cols u16, cursor ?PageResizeCursor) ! {
 
 	// At the end of the reflow, setup our total row cache.
 	self.total_rows = reflow_cursor.total_rows
+	self.rebuild_index()
+	self.structure_epoch++
 
 	// If our total rows is less than our active rows, we need to grow.
 	// This can happen if you're growing columns such that enough active
@@ -6269,6 +7173,30 @@ fn (mut self PageList) resize_cols(cols u16, cursor ?PageResizeCursor) ! {
 	if !enough {
 		for _ in total .. uint(self.rows) {
 			_ = self.grow()!
+		}
+	}
+
+	// Enforce dual scrollback caps after reflow if line wrapping expanded row count.
+	if self.max_lines > 0 {
+		eff_max_lines := if self.max_lines > uint(self.rows) {
+			self.max_lines
+		} else {
+			uint(self.rows)
+		}
+		if self.total_rows > eff_max_lines {
+			self.evict_oldest_rows(self.total_rows - eff_max_lines, 0)
+		}
+	}
+	if self.cold_enabled() {
+		for {
+			first := self.pages.first or { break }
+			last := self.pages.last or { break }
+			if voidptr(first) == voidptr(last) || self.page_size <= self.max_size() {
+				break
+			}
+			if !self.pop_oldest_page(0) {
+				break
+			}
 		}
 	}
 
@@ -6340,12 +7268,23 @@ fn (mut self PageList) resize_without_reflow(opts PageResizeOpts) ! {
 			// the new size.
 			mut it := self.page_iterator(.right_down, Point.new(.screen, Coordinate{}), none)
 			for {
-				chunk := it.next() or { break }
+				chunk := it.next_raw() or { break }
+				if !isnil(chunk.node.cold) && chunk.node.data.rows.len == 0 {
+					unsafe {
+						mut cnode := chunk.node
+						if cols < cnode.cold.clamped_cols {
+							cnode.cold.clamped_cols = cols
+						}
+						cnode.data.size.cols = cols
+					}
+					continue
+				}
 				mut page := &chunk.node.data
 				for i in 0 .. int(page.size.rows) {
 					page.clear_cells(u16(i), cols, self.cols)
 				}
 				page.size.cols = cols
+				unsafe { chunk.node.mark_warm_dirty() }
 				page.assert_integrity()
 			}
 
@@ -6358,6 +7297,7 @@ fn (mut self PageList) resize_without_reflow(opts PageResizeOpts) ! {
 			}
 
 			self.cols = cols
+			self.structure_epoch++
 		} else if cols > self.cols {
 			// Make our columns larger. This is a bit more complicated because
 			// pages may not have the capacity for this. If they don't have
@@ -6366,18 +7306,31 @@ fn (mut self PageList) resize_without_reflow(opts PageResizeOpts) ! {
 
 			mut it := self.page_iterator(.right_down, Point.new(.screen, Coordinate{}), none)
 			for {
-				chunk := it.next() or { break }
+				chunk := it.next_raw() or { break }
+				if !isnil(chunk.node.cold) && chunk.node.data.rows.len == 0
+					&& chunk.node.data.capacity.cols >= cols {
+					unsafe {
+						mut cnode := chunk.node
+						cnode.data.size.cols = cols
+					}
+					continue
+				}
+				mut cnode := unsafe { chunk.node }
+				cnode.ensure_warm()
 				// We need to restore our old cols after we resize because
 				// we have an assertion on this and we want to be able to
 				// call this method multiple times.
 				self.cols = old_cols
 				self.resize_without_reflow_grow_cols(cols, chunk) or {
 					self.min_max_size = old_min_max_size
+					self.rebuild_index()
 					return err
 				}
 			}
 
 			self.cols = cols
+			self.rebuild_index()
+			self.structure_epoch++
 		}
 		assert self.total_rows == old_total_rows
 	}
@@ -6395,6 +7348,8 @@ fn (mut self PageList) resize_without_reflow(opts PageResizeOpts) ! {
 
 			// Account for our trimmed rows in the total row cache.
 			self.total_rows -= uint(trimmed)
+			self.row_end = self.row_base + u64(self.total_rows)
+			self.structure_epoch++
 
 			// If we didn't trim enough, just modify our row count and this
 			// will create additional history.
@@ -6480,6 +7435,7 @@ fn (mut self PageList) resize_without_reflow_grow_cols(cols u16, chunk PageChunk
 	// is only true if we resized to less cols earlier.
 	if page.capacity.cols >= cols {
 		page.size.cols = cols
+		unsafe { chunk.node.mark_warm_dirty() }
 		return
 	}
 
@@ -6506,10 +7462,12 @@ fn (mut self PageList) resize_without_reflow_grow_cols(cols u16, chunk PageChunk
 	// created a page where we'll never reclaim capacity. To avoid this, we
 	// try to fill our previous page first if it has excess capacity.
 	if initial_prev_node := chunk.node.prev {
-		prev_node := unsafe { initial_prev_node }
+		mut prev_node := unsafe { initial_prev_node }
 		mut prev_page := &prev_node.data
 		// We only want scenarios where we have excess capacity.
 		if prev_page.size.rows < prev_page.capacity.rows {
+			prev_node.ensure_warm()
+			prev_node.mark_warm_dirty()
 			len := if u32(prev_page.capacity.rows) - u32(prev_page.size.rows) < u32(page.size.rows) {
 				prev_page.capacity.rows - prev_page.size.rows
 			} else {
@@ -6536,6 +7494,9 @@ fn (mut self PageList) resize_without_reflow_grow_cols(cols u16, chunk PageChunk
 					if voidptr(p.node) == voidptr(chunk.node) && p.y < len {
 						p.node = prev_node
 						p.y += prev_page.size.rows - len
+						if voidptr(p) != voidptr(self.viewport_pin) {
+							p.node_gen = prev_node.gen
+						}
 					}
 				}
 			}
@@ -6567,12 +7528,16 @@ fn (mut self PageList) resize_without_reflow_grow_cols(cols u16, chunk PageChunk
 
 		// Insert our new page.
 		self.pages.insert_before(chunk.node, new_node)
+		self.page_count++
 
 		// Update our tracked pins that pointed to this previous page.
 		for mut p in self.tracked_pins_storage {
 			if voidptr(p.node) == voidptr(chunk.node) && p.y >= y_start && p.y < y_end {
 				p.node = new_node
 				p.y -= y_start
+				if voidptr(p) != voidptr(self.viewport_pin) {
+					p.node_gen = new_node.gen
+				}
 			}
 		}
 		new_page.assert_integrity()
@@ -6582,6 +7547,9 @@ fn (mut self PageList) resize_without_reflow_grow_cols(cols u16, chunk PageChunk
 	// Remove the old page. Deallocate the old page.
 	self.pages.remove(chunk.node)
 	self.destroy_node(chunk.node)
+	if self.page_count > 0 {
+		self.page_count--
+	}
 }
 
 // ============================================================
@@ -6589,12 +7557,18 @@ fn (mut self PageList) resize_without_reflow_grow_cols(cols u16, chunk PageChunk
 // ============================================================
 
 pub fn (mut self PageList) clear_dirty() {
+	self.bind_cold_cache()
 	mut node := self.pages.first
 	for {
 		mut n := node or { break }
 		n.data.dirty = false
-		for y in 0 .. int(n.data.size.rows) {
-			n.data.rows[y].header.dirty = false
+		if !isnil(n.cold) {
+			unsafe { n.cold.dirty = false }
+		}
+		if n.data.rows.len > 0 {
+			for y in 0 .. int(n.data.size.rows) {
+				n.data.rows[y].header.dirty = false
+			}
 		}
 		node = n.next
 	}
@@ -6724,6 +7698,7 @@ pub fn (self &PageList) verify_integrity() ?PageListIntegrityError {
 	// Verify the row cache and reject nodes whose serial predates the oldest
 	// still-valid allocation after page recycling.
 	mut actual_rows := uint(0)
+	mut actual_pages := uint(0)
 	mut node := self.pages.first
 	for {
 		current := node or { break }
@@ -6731,9 +7706,13 @@ pub fn (self &PageList) verify_integrity() ?PageListIntegrityError {
 			return .page_serial_invalid
 		}
 		actual_rows += uint(current.data.size.rows)
+		actual_pages++
 		node = current.next
 	}
 	if actual_rows != self.total_rows {
+		return .total_rows_mismatch
+	}
+	if self.page_count != 0 && actual_pages != self.page_count {
 		return .total_rows_mismatch
 	}
 

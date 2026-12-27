@@ -30,6 +30,15 @@ pub fn (mut self Discover) deinit() {
 	// CoreText's source discovery object owns no persistent native state.
 }
 
+pub fn (self &Discover) discover_first(desc Descriptor) !DeferredFaceValue {
+	if self.backend.has_fontconfig() {
+		return self.fontconfig.discover_first(desc)
+	}
+	mut it := self.discover(desc)!
+	defer { it.deinit() }
+	return it.next()
+}
+
 pub fn (self &Discover) discover(desc Descriptor) !DiscoverIterator {
 	if self.backend.has_fontconfig() {
 		return DiscoverIterator{
@@ -53,6 +62,19 @@ pub fn (self &Discover) discover(desc Descriptor) !DiscoverIterator {
 	}
 	return DiscoverIterator{
 		backend: self.backend
+	}
+}
+
+pub fn (self &Discover) discover_fallback_cached(desc Descriptor) ?DeferredFaceValue {
+	if self.backend.has_fontconfig() {
+		return self.fontconfig.discover_fallback_cached(desc)
+	}
+	return none
+}
+
+pub fn (self &Discover) record_fallback_cache(desc Descriptor, face &DeferredFace) {
+	if self.backend.has_fontconfig() {
+		self.fontconfig.record_fallback_cache(desc, face)
 	}
 }
 

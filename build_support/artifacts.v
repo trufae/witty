@@ -26,19 +26,42 @@ fn compiler_argument(value string) string {
 	return "'" + value.replace("'", "'\\''") + "'"
 }
 
+pub fn fastc_supports_noalloc(compiler string) bool {
+	if compiler == '' { return false }
+	resolved := resolve_executable(compiler) or { return false }
+	fn_file := os.join_path(os.dir(resolved), 'vlib', 'v', 'gen', 'fastc', 'fn.v')
+	if !os.is_file(fn_file) { return false }
+	text := os.read_file(fn_file) or { return false }
+	if text.contains('fastc parser does not support @[noalloc]')
+		|| text.contains("g.unsupported('@[noalloc] contracts; use the C backend')") {
+		return false
+	}
+	return true
+}
+
+pub fn (d Driver) fastc_supports_noalloc() bool {
+	fastc_env := os.getenv('FASTC')
+	compiler := if fastc_env != '' { fastc_env } else { d.cfg.compiler }
+	return fastc_supports_noalloc(compiler)
+}
+
 // app_backend is the V backend of the desktop executable. Select FastC only for
-// native macOS debug executables and native Linux debug and release executables. Other
-// targets and artifacts, such as tests and libraries, use the C backend. WITTY_BACKEND=c
-// selects the C backend for the executable too.
+// native macOS debug executables and native Linux debug and release executables when
+// FastC supports @[noalloc] declarations. Other targets and artifacts, such as tests
+// and libraries, use the C backend. WITTY_BACKEND=c selects the C backend too.
 pub fn (d Driver) app_backend() string {
 	if d.cfg.steps == ['fastc'] { return 'fastc' }
-	if os.getenv('WITTY_BACKEND') == 'c' { return 'c' }
+	backend_env := os.getenv('WITTY_BACKEND')
+	if backend_env == 'c' { return 'c' }
 	host := host_target()
 	if d.cfg.app_runtime != 'ui' || d.cfg.target.os != host.os || d.cfg.target.arch != host.arch
 		|| d.cfg.target.abi == 'musl' || d.cfg.mode in [.release_safe, .release_small] {
 		return 'c'
 	}
 	if !(d.cfg.target.os == 'linux' || (d.cfg.target.os == 'macos' && d.cfg.mode == .debug)) {
+		return 'c'
+	}
+	if backend_env != 'fastc' && !d.fastc_supports_noalloc() {
 		return 'c'
 	}
 	return 'fastc'
@@ -169,6 +192,19 @@ fn (d Driver) v_backend_arguments(artifact Artifact, deps NativeDeps, backend st
 			args << ['-ldflags', compiler_argument(flag)]
 		}
 		return args
+	}
+	if artifact == .exe && !d.tinycc(backend) && !d.cfg.target.wasm() {
+		if d.cfg.mode in [.release_fast, .release_small] {
+			if d.cfg.target.darwin() {
+				args << ['-ldflags', '-Wl,-dead_strip']
+			} else if d.cfg.target.os != 'windows' {
+				args << ['-cflags', '-ffunction-sections', '-cflags', '-fdata-sections',
+					'-ldflags', '-Wl,--gc-sections']
+				if d.cfg.strip {
+					args << ['-cflags', '-fno-asynchronous-unwind-tables']
+				}
+			}
+		}
 	}
 	for archive in deps.archives {
 		if d.tinycc(backend) && d.cfg.target.os == 'linux' {
@@ -363,15 +399,8 @@ fn (d Driver) build_vt_overlapped(background bool, while_compiling ...fn () !) !
 		}
 	} else {
 		loader := output.all_before_last('.wasm') + '.js'
-		args << ['-ldflags', '-sSTANDALONE_WASM=1', '-ldflags', '--no-entry',
-			'-ldflags', '-sMODULARIZE=1', '-ldflags', '-sEXPORT_NAME=GhosttyVT',
-			// The selected V runtime rejects pointers in the first 64 KiB.
-			// Place Wasm static data above that compiler-owned guard, too.
-			'-ldflags', '-sGLOBAL_BASE=65536',
-			'-ldflags', '-sEXPORTED_RUNTIME_METHODS=HEAPU8,HEAPU16,HEAPU32',
-			'-ldflags', '--js-library=' + compiler_argument(os.join_path(d.cfg.root, 'wasm_log', 'host.js')),
-			'-ldflags', '-sALLOW_MEMORY_GROWTH=1', '-ldflags', wasm_export_argument(d.cfg.root, files)!,
-			'-o', loader, source]
+		args << wasm_vt_link_flags(d.cfg.root, files)!
+		args << ['-o', loader, source]
 		checked_process(d.cfg.root, args)!
 	}
 	if !d.cfg.target.wasm() {
@@ -389,10 +418,11 @@ fn (d Driver) build_vt_overlapped(background bool, while_compiling ...fn () !) !
 			}
 		}
 		d.install_tree(os.join_path(d.cfg.root, 'include', 'witty'), 'include/witty', [])!
+		pc_version := read_version_file(d.cfg.root) or { d.cfg.version }
 		pc :=
 			'prefix=\x24{pcfiledir}/../..\nincludedir=\x24{prefix}/include\nlibdir=\x24{prefix}/lib\n\n' +
 			'Name: libwitty-vt\nURL: https://github.com/witty-terminal/witty\nDescription: Witty VT library\n' +
-			'Version: 0.1.0\nCflags: -I\x24{includedir}\nLibs: -L\x24{libdir} -lwitty-vt'
+			'Version: ${pc_version}\nCflags: -I\x24{includedir}\nLibs: -L\x24{libdir} -lwitty-vt'
 		d.install_text('share/pkgconfig/libwitty-vt.pc', pc)!
 		if d.cfg.target.darwin() && (linked || !os.exists(output + '.dSYM')) {
 			checked_process(d.cfg.root, ['dsymutil', output, '-o', output + '.dSYM'])!
@@ -540,7 +570,10 @@ fn (d Driver) link_library(object string, output string, deps NativeDeps, vt boo
 			if vt { 'libwitty-vt.0.dylib' } else { os.base(output) }]
 		if vt { command << ['-current_version', '0.1.0', '-compatibility_version', '0.1.0'] }
 	} else if vt && d.cfg.target.os != 'windows' {
-		command << '-Wl,-soname,libwitty-vt.so.0'
+		command << ['-Wl,-soname,libwitty-vt.so.0', '-Wl,--no-undefined']
+		if d.cfg.mode in [.release_fast, .release_small] {
+			command << '-Wl,--gc-sections'
+		}
 	} else if d.cfg.target.os == 'windows' {
 		command << '-Wl,--export-all-symbols'
 	}
@@ -591,6 +624,25 @@ fn (d Driver) runtime_archive() !string {
 		compiler:  d.cfg.target_tool('CC', 'clang')
 		arguments: d.cfg.sdk_arguments()!
 	}, flags)
+}
+
+pub fn wasm_vt_link_flags(root string, files []string) ![]string {
+	return [
+		'-ldflags', '-sSTANDALONE_WASM=1',
+		'-ldflags', '--no-entry',
+		'-ldflags', '-sMODULARIZE=1',
+		'-ldflags', '-sEXPORT_NAME=GhosttyVT',
+		// The selected V runtime rejects pointers in the first 64 KiB.
+		// Place Wasm static data above that compiler-owned guard, too.
+		'-ldflags', '-sGLOBAL_BASE=65536',
+		// _vinit + terminal__gen_table allocate ~65 KiB of stack frames, which
+		// overflows Emscripten's 64 KiB default stack into static .data/.bss.
+		'-ldflags', '-sSTACK_SIZE=2097152',
+		'-ldflags', '-sEXPORTED_RUNTIME_METHODS=HEAPU8,HEAPU16,HEAPU32',
+		'-ldflags', '--js-library=' + compiler_argument(os.join_path(root, 'wasm_log', 'host.js')),
+		'-ldflags', '-sALLOW_MEMORY_GROWTH=1',
+		'-ldflags', wasm_export_argument(root, files)!,
+	]
 }
 
 // Zig @export has a named export list; Emscripten needs that same list at link

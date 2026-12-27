@@ -28,10 +28,31 @@ fn main() {
 		root = root.replace('\\', '/')
 	}
 
+	ktf_path := join_path(root, 'build_support', 'known_test_failures.txt')
+	if is_file(ktf_path) {
+		ktf_text := read_file(ktf_path) or {
+			eprintln('ci_test.vsh: failed to read ${ktf_path}: ${err}')
+			exit(1)
+		}
+		mut active := []string{}
+		for line in ktf_text.split_into_lines() {
+			trimmed := line.all_before('#').trim_space()
+			if trimmed != '' {
+				active << trimmed
+			}
+		}
+		if active.len > 0 {
+			eprintln('build_support/known_test_failures.txt must be empty (no silent xfails):')
+			for entry in active {
+				eprintln('  ${entry}')
+			}
+			exit(1)
+		}
+	}
+
 	mut pass_args := args[1..].clone()
-	// On a release tag checkout, Git version detection rejects tags that are not
-	// build.zig's vX.Y.Z. Tests are Debug builds of the tip channel, as on branches,
-	// so give them a prerelease of the tag rather than the stable release version.
+	// Tests are Debug builds of the tip channel, as on branches, so on a release
+	// tag checkout give them a -test prerelease of the normalized tag version.
 	release_tag := getenv_opt('RELEASE_TAG') or { '' }
 	if release_tag != '' {
 		version := if release_tag.starts_with('v') { release_tag[1..] } else { release_tag }

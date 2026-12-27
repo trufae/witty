@@ -5,12 +5,108 @@ import internal_os
 import log
 import os
 import pty
+import time
+
+#include "@VMODROOT/termio/exec_reader_nix.h"
+
+fn C.witty_pty_ring_create(slot_cap uint) voidptr
+fn C.witty_pty_ring_free(ring voidptr)
+fn C.witty_pty_ring_acquire_slot(ring voidptr, out_buf &&u8) int
+fn C.witty_pty_ring_commit_slot(ring voidptr, len uint)
+fn C.witty_pty_ring_finish(ring voidptr)
+fn C.witty_pty_ring_consumer_idle(ring voidptr) int
+fn C.witty_pty_ring_consume_begin(ring voidptr, out_buf &&u8, out_len &uint) int
+fn C.witty_pty_ring_consume_end(ring voidptr)
+fn C.witty_pty_ring_consume_end_n(ring voidptr, count u64)
+fn C.witty_pty_ring_peek_at(ring voidptr, offset u64, out_buf &&u8, out_len &uint) int
+fn C.witty_pty_ring_has_more(ring voidptr) int
 
 pub const pty_read_buf_size = 65536
 pub const pty_batch_max_bytes = 262144
+const pty_coalesce_drain_max_bytes = 524288
+const pty_wakeup_coalesce_ns = i64(16_000_000)
 
 fn spawn_reader(fd pty.Fd, quit internal_os.PipeFd, io &Termio) thread {
 	return spawn thread_main_posix(fd, quit, io)
+}
+
+fn reader_consumer_main(ring voidptr, io &Termio) {
+	mut tio := unsafe { io }
+	mut last_wakeup_ns := i64(0)
+	mut pending_wakeup := false
+
+	for {
+		mut buf_ptr := unsafe { &u8(nil) }
+		mut buf_len := uint(0)
+		if C.witty_pty_ring_consume_begin(ring, &buf_ptr, &buf_len) == 0 {
+			break
+		}
+
+		// Coalesce multiple queued ring slots up to 1 MiB under a single
+		// renderer_state.mutex acquisition when the inspector is inactive,
+		// eliminating per-64 KiB lock roundtrips and timer sleep penalties.
+		mut slots_consumed := u64(1)
+		mut total_bytes := int(buf_len)
+		tio.renderer_state.mutex.lock()
+		if !isnil(tio.renderer_state.inspector) {
+			if buf_len > 0 {
+				slice := unsafe { buf_ptr.vbytes(int(buf_len)) }
+				tio.process_output_locked(slice, false)
+			}
+		} else {
+			tio.reset_cursor_blink_throttled()
+			if buf_len > 0 {
+				slice := unsafe { buf_ptr.vbytes(int(buf_len)) }
+				tio.process_output_locked_no_cursor(slice)
+			}
+			for total_bytes < pty_coalesce_drain_max_bytes {
+				mut next_ptr := unsafe { &u8(nil) }
+				mut next_len := uint(0)
+				if C.witty_pty_ring_peek_at(ring, slots_consumed, &next_ptr, &next_len) == 0 {
+					break
+				}
+				slots_consumed += 1
+				if next_len > 0 {
+					next_slice := unsafe { next_ptr.vbytes(int(next_len)) }
+					tio.process_output_locked_no_cursor(next_slice)
+					total_bytes += int(next_len)
+				}
+			}
+		}
+		tio.renderer_state.mutex.unlock()
+		C.witty_pty_ring_consume_end_n(ring, slots_consumed)
+
+		if total_bytes > 0 {
+			more := C.witty_pty_ring_has_more(ring) != 0
+			now := i64(time.sys_mono_now())
+			mut sent_wakeup := false
+			// Wake immediately when the ring drains (sub-ms interactive latency)
+			// or when the coalescing window has elapsed during sustained floods.
+			if !more || last_wakeup_ns == 0 || (now - last_wakeup_ns) >= pty_wakeup_coalesce_ns {
+				tio.terminal_stream.handler.queue_render() or {
+					panic('unreachable: renderer wakeup failed while consuming pty batch: ${err}')
+				}
+				last_wakeup_ns = now
+				pending_wakeup = false
+				sent_wakeup = true
+			} else {
+				pending_wakeup = true
+			}
+
+			// Under sustained floods, briefly deschedule once per 16 ms frame
+			// boundary so a waiting renderer thread can win the futex handoff
+			// without starving across consecutive coalesced batches.
+			if more && sent_wakeup {
+				time.sleep(20 * time.microsecond)
+			}
+		}
+	}
+
+	if pending_wakeup {
+		tio.terminal_stream.handler.queue_render() or {
+			panic('unreachable: renderer wakeup failed while flushing pty batch: ${err}')
+		}
+	}
 }
 
 pub fn thread_main_posix(fd int, quit int, io &Termio) {
@@ -36,8 +132,29 @@ pub fn thread_main_posix(fd int, quit int, io &Termio) {
 		}
 	}
 
-	// Take a mutable alias to the Termio so we can call process_output_batch.
 	mut tio := unsafe { io }
+	ring := if tio != unsafe { nil } {
+		C.witty_pty_ring_create(uint(pty_batch_max_bytes))
+	} else {
+		unsafe { nil }
+	}
+	if tio != unsafe { nil } && ring == unsafe { nil } {
+		panic('failed to allocate pty reader ring buffer')
+	}
+	if ring != unsafe { nil } {
+		consumer := spawn reader_consumer_main(ring, tio)
+		defer {
+			C.witty_pty_ring_finish(ring)
+			consumer.wait()
+			C.witty_pty_ring_free(ring)
+		}
+		thread_main_posix_loop(fd, quit, ring)
+	} else {
+		thread_main_posix_loop(fd, quit, unsafe { nil })
+	}
+}
+
+fn thread_main_posix_loop(fd int, quit int, ring voidptr) {
 
 	// Set the fd to non-blocking so we can try to read in a tight loop
 	// and only fall back to poll when there's no data.
@@ -66,23 +183,54 @@ pub fn thread_main_posix(fd int, quit int, io &Termio) {
 		revents: 0
 	}
 
-	mut buf := [pty_read_buf_size]u8{}
-	mut batch := []u8{cap: pty_batch_max_bytes}
+	mut drain_buf := if ring == unsafe { nil } {
+		[]u8{len: pty_read_buf_size}
+	} else {
+		[]u8{}
+	}
 	mut saw_eof := false
 	for {
-		// Inner loop: drain all non-blocking bytes up to pty_batch_max_bytes
-		// before acquiring renderer_state.mutex and waking the renderer once.
+		// Inner loop: drain non-blocking reads directly into preallocated ring
+		// slots so PTY I/O overlaps with VT parsing and renderer mutex handoffs.
 		for {
-			batch.clear()
+			mut slot_ptr := unsafe { &u8(nil) }
+			if ring != unsafe { nil } {
+				if C.witty_pty_ring_acquire_slot(ring, &slot_ptr) == 0 {
+					return
+				}
+			} else {
+				slot_ptr = unsafe { &drain_buf[0] }
+			}
+
+			// Adaptive batch target: if the consumer is idle, commit after the
+			// first 64 KiB read so parsing begins immediately in parallel;
+			// while the consumer is busy, coalesce up to 256 KiB per slot.
+			batch_limit := if ring != unsafe { nil }
+				&& C.witty_pty_ring_consumer_idle(ring) != 0 {
+				pty_read_buf_size
+			} else {
+				pty_batch_max_bytes
+			}
+
+			mut batch_len := 0
 			mut eof := false
-			for batch.len < pty_batch_max_bytes {
-				remaining := pty_batch_max_bytes - batch.len
-				chunk_limit := if remaining < pty_read_buf_size {
+			for batch_len < batch_limit {
+				remaining := batch_limit - batch_len
+				chunk_limit := if ring == unsafe { nil } && remaining > drain_buf.len {
+					drain_buf.len
+				} else if remaining < pty_read_buf_size {
 					remaining
 				} else {
 					pty_read_buf_size
 				}
-				n := C.witty_read_retry(fd, &buf[0], uint(chunk_limit))
+				dest := unsafe {
+					if ring != unsafe { nil } {
+						slot_ptr + batch_len
+					} else {
+						&drain_buf[0]
+					}
+				}
+				n := C.witty_read_retry(fd, dest, uint(chunk_limit))
 				if n < 0 {
 					match C.witty_read_error_kind() {
 						// No more data, flush any buffered bytes and fall back to poll.
@@ -91,8 +239,8 @@ pub fn thread_main_posix(fd int, quit int, io &Termio) {
 						}
 						// The pty is closed. Flush buffered bytes and shut down cleanly.
 						2 {
-							if tio != unsafe { nil } && batch.len > 0 {
-								tio.process_output_batch(batch)
+							if ring != unsafe { nil } && batch_len > 0 {
+								C.witty_pty_ring_commit_slot(ring, uint(batch_len))
 							}
 							log.info('io reader exiting')
 							return
@@ -112,21 +260,17 @@ pub fn thread_main_posix(fd int, quit int, io &Termio) {
 					break
 				}
 				saw_eof = false
-				if tio != unsafe { nil } {
-					unsafe {
-						batch.push_many(&buf[0], int(n))
-					}
-				}
+				batch_len += int(n)
 			}
 
-			if tio != unsafe { nil } && batch.len > 0 {
-				tio.process_output_batch(batch)
+			if ring != unsafe { nil } && batch_len > 0 {
+				C.witty_pty_ring_commit_slot(ring, uint(batch_len))
 			}
 
 			if eof {
 				break
 			}
-			if batch.len >= pty_batch_max_bytes {
+			if batch_len >= batch_limit {
 				// Check quit pipe between full batches so continuous output floods
 				// still exit promptly when the surface closes.
 				pollfds[1].revents = 0
@@ -168,28 +312,41 @@ pub fn thread_main_posix(fd int, quit int, io &Termio) {
 			}
 			if (pollfds[0].revents & pollin) == 0 {
 				for {
-					batch.clear()
+					mut slot_ptr := unsafe { &u8(nil) }
+					if ring != unsafe { nil } {
+						if C.witty_pty_ring_acquire_slot(ring, &slot_ptr) == 0 {
+							return
+						}
+					} else {
+						slot_ptr = unsafe { &drain_buf[0] }
+					}
+					mut batch_len := 0
 					mut drained := false
-					for batch.len < pty_batch_max_bytes {
-						remaining := pty_batch_max_bytes - batch.len
-						chunk_limit := if remaining < pty_read_buf_size {
+					for batch_len < pty_batch_max_bytes {
+						remaining := pty_batch_max_bytes - batch_len
+						chunk_limit := if ring == unsafe { nil } && remaining > drain_buf.len {
+							drain_buf.len
+						} else if remaining < pty_read_buf_size {
 							remaining
 						} else {
 							pty_read_buf_size
 						}
-						n := C.witty_read_retry(fd, &buf[0], uint(chunk_limit))
+						dest := unsafe {
+							if ring != unsafe { nil } {
+								slot_ptr + batch_len
+							} else {
+								&drain_buf[0]
+							}
+						}
+						n := C.witty_read_retry(fd, dest, uint(chunk_limit))
 						if n <= 0 {
 							drained = true
 							break
 						}
-						if tio != unsafe { nil } {
-							unsafe {
-								batch.push_many(&buf[0], int(n))
-							}
-						}
+						batch_len += int(n)
 					}
-					if tio != unsafe { nil } && batch.len > 0 {
-						tio.process_output_batch(batch)
+					if ring != unsafe { nil } && batch_len > 0 {
+						C.witty_pty_ring_commit_slot(ring, uint(batch_len))
 					}
 					if drained {
 						break

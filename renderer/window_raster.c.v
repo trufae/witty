@@ -1,6 +1,6 @@
 module renderer
 
-$if vinix ?|| (macos && !renderer_opengl ?) {
+$if !wasm32 && !renderer_webgl ? {
 	#include "@VMODROOT/renderer/window_raster.h"
 
 	@[typedef]
@@ -9,6 +9,8 @@ $if vinix ?|| (macos && !renderer_opengl ?) {
 		bg_cells         voidptr
 		grayscale        voidptr
 		color            voidptr
+		dirty_rows       voidptr
+		dirty_rows_count uint
 		bg_count         uint
 		stride           uint
 		width            i32
@@ -36,4 +38,5 @@ $if vinix ?|| (macos && !renderer_opengl ?) {
 
 	fn C.witty_window_raster_background(frame &C.witty_raster_frame)
 	fn C.witty_window_raster_glyphs(frame &C.witty_raster_frame, data voidptr, count uint)
+	fn C.witty_window_raster_bgra_to_rgba(bgra &u32, rgba &u8, pixel_count uint)
 }

@@ -1,7 +1,8 @@
 #!/usr/bin/env -S v run
 
-// Exercise the Windows desktop build outside the checkout on an x64 CI runner.
+// Exercise the Windows desktop and libwitty-vt builds outside the checkout on an x64 CI runner.
 import compress.szip
+import dl
 import flag
 import time
 
@@ -187,6 +188,52 @@ fn check_detached_startup(exe string, cwd string, env_map map[string]string) ! {
 	}
 }
 
+type VtAbiFn = fn () u32
+
+type VtVerFn = fn () &char
+
+type VtPasteFn = fn (&u8, uint) bool
+
+fn verify_vt_package(vt_root string) ! {
+	header := join_path(vt_root, 'include', 'witty', 'vt.h')
+	pc_file := join_path(vt_root, 'share', 'pkgconfig', 'libwitty-vt.pc')
+	vt_dll := join_path(vt_root, 'lib', 'libwitty-vt.dll')
+	for required in [header, pc_file, vt_dll] {
+		if !is_file(required) {
+			return error('Missing packaged libwitty-vt artifact: ${required}')
+		}
+	}
+	$if windows {
+		lib := dl.open_opt(vt_dll, dl.rtld_now) or {
+			return error('failed to load ${vt_dll}: ${err}')
+		}
+		defer {
+			dl.close(lib)
+		}
+		abi_sym := dl.sym_opt(lib, 'witty_vt_abi_version')!
+		ver_sym := dl.sym_opt(lib, 'witty_vt_version_string')!
+		paste_sym := dl.sym_opt(lib, 'witty_paste_is_safe')!
+		abi_fn := unsafe { VtAbiFn(abi_sym) }
+		ver_fn := unsafe { VtVerFn(ver_sym) }
+		paste_fn := unsafe { VtPasteFn(paste_sym) }
+		abi := abi_fn()
+		if abi != 0x00010000 {
+			return error('Unexpected witty_vt_abi_version(): 0x${abi:x}')
+		}
+		ver_ptr := ver_fn()
+		ver_str := unsafe { cstring_to_vstring(ver_ptr) }
+		if ver_str == '' {
+			return error('witty_vt_version_string() returned empty string')
+		}
+		ok_bytes := 'echo ok'.bytes()
+		bad_bytes := 'echo\nbad'.bytes()
+		if !paste_fn(ok_bytes.data, uint(ok_bytes.len))
+			|| paste_fn(bad_bytes.data, uint(bad_bytes.len)) {
+			return error('witty_paste_is_safe() failed sanity check')
+		}
+	}
+}
+
 fn main() {
 	mut fp := flag.new_flag_parser(args)
 	fp.application('windows_smoke.vsh')
@@ -218,11 +265,19 @@ fn main() {
 		szip.extract_zip_to_dir(archive, root) or {
 			fail('failed to extract ${archive}: ${err}')
 		}
+		vt_extract := join_path(root, 'vt-pkg')
+		mkdir_all(vt_extract) or { fail('failed to create ${vt_extract}: ${err}') }
+		vt_archive := join_path(runner_temp, 'witty-vt-windows-x86_64.zip')
+		szip.extract_zip_to_dir(vt_archive, vt_extract) or {
+			fail('failed to extract ${vt_archive}: ${err}')
+		}
+		verify_vt_package(vt_extract) or { fail(err.msg()) }
 	} else {
 		cp_all(install, join_path(root, 'witty'), true) or {
 			fail('failed to copy ${install}: ${err}')
 		}
 	}
+	verify_vt_package(join_path(root, 'witty')) or { fail(err.msg()) }
 
 	exe_dir := join_path(root, 'witty', 'bin')
 	exe := join_path(exe_dir, 'witty.exe')
@@ -238,6 +293,12 @@ fn main() {
 	comspec := find_env_case_insensitive(env, 'COMSPEC')
 	if comspec == '' {
 		fail('COMSPEC environment variable is not set')
+	}
+
+	ver_code, ver_out, ver_err := run_with_timeout([exe, '--version'], root, env,
+		30 * time.second) or { fail(err.msg()) }
+	if ver_code != 0 || !ver_out.contains('app runtime') {
+		fail('witty.exe --version failed outside checkout (${ver_code}): ${ver_out}\n${ver_err}')
 	}
 
 	work := join_path(root, 'shell directory')

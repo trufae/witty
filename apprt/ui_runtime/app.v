@@ -13,26 +13,30 @@ import ui
 
 struct App {
 mut:
-	core             &core.App
-	runtime          &apprt.RuntimeApp
-	tabs             []Tab
-	active_tab       int
-	next_id          int
-	focused          bool = true
-	ready            bool
-	started          bool
-	initializing     &Pane = unsafe { nil }
-	screenshot       string
-	screenshot_delay f64
-	capture_size     apprt.SurfaceSize
-	capture_started  bool
-	capture_due      bool
-	capture_complete bool
-	failure          ?IError
-	dialog           ?Dialog
-	palette          bool
-	palette_query    string
-	context_menu     ?ui.Rect
+	core                  &core.App
+	runtime               &apprt.RuntimeApp
+	tabs                  []Tab
+	active_tab            int
+	next_id               int
+	focused               bool = true
+	ready                 bool
+	started               bool
+	initializing          &Pane = unsafe { nil }
+	screenshot            string
+	screenshot_delay      f64
+	capture_size          apprt.SurfaceSize
+	capture_started       bool
+	capture_due           bool
+	capture_complete      bool
+	failure               ?IError
+	dialog                ?Dialog
+	palette               bool
+	palette_query         string
+	palette_selected      int
+	palette_mode          PaletteMode
+	theme_names           []string
+	theme_override        ?string
+	context_menu          ?ui.Rect
 	toast                 string
 	toast_timer           ui.TimerId
 	pending_key           ?input.KeyEvent
@@ -41,11 +45,47 @@ mut:
 	scrollbar_dragging    bool
 	scrollbar_drag_pane   int
 	scrollbar_drag_offset f64
+	software_fallback     bool
+	ipc_server            IpcServerState
 }
 
 __global g_app = &App(unsafe { nil })
 
+pub fn has_linux_display_env_for_backend(display string, wayland_display string, has_wayland bool) bool {
+	has_x11 := display.trim_space().len > 0
+	if has_wayland {
+		return has_x11 || wayland_display.trim_space().len > 0
+	}
+	return has_x11
+}
+
+pub fn has_linux_display_env(display string, wayland_display string) bool {
+	has_wayland := $if sokol_wayland ? { true } $else { false }
+	return has_linux_display_env_for_backend(display, wayland_display, has_wayland)
+}
+
+fn linux_display_error(display string, wayland_display string, has_wayland bool) ?string {
+	if has_linux_display_env_for_backend(display, wayland_display, has_wayland) {
+		return none
+	}
+	if !has_wayland && wayland_display.trim_space().len > 0 {
+		return 'WAYLAND_DISPLAY is set, but DISPLAY is unset and this binary was built without native Wayland support (-Dwayland=true)'
+	}
+	return 'no display server found (neither DISPLAY nor WAYLAND_DISPLAY is set); cannot launch Witty GUI'
+}
+
+fn check_display_available() ! {
+	$if linux && !vinix ? && !headless ? && !ui_headless ? {
+		has_wayland := $if sokol_wayland ? { true } $else { false }
+		if msg := linux_display_error(os.getenv('DISPLAY'), os.getenv('WAYLAND_DISPLAY'),
+			has_wayland) {
+			return error(msg)
+		}
+	}
+}
+
 pub fn run(mut terminal core.App, path string, delay f64) ! {
+	check_display_available()!
 	internal_os.init_global_domain() or { log.warn('i18n initialization failed: ${err}') }
 	mut config := configpkg.Config.load_argv(internal_os.process_args()) or { config_load_failure(err) }
 	if path != '' {
@@ -61,10 +101,16 @@ pub fn run(mut terminal core.App, path string, delay f64) ! {
 	app.runtime.user_data = app
 	g_app = app
 	defer {
+		app.stop_ipc_server()
 		stop_reload_signal()
 		g_app = unsafe { nil }
 	}
 	_ = start_reload_signal(ui.request_refresh)
+	if path == '' {
+		app.start_ipc_server(app.runtime.config.class or { default_window_class() }, ui.request_refresh) or {
+			log.warn('single-instance IPC socket unavailable: ${err}')
+		}
+	}
 	run_window(mut app)
 	if err := app.failure { return err }
 	if !app.started { return error('UI could not open a terminal window') }
@@ -75,11 +121,7 @@ pub fn run(mut terminal core.App, path string, delay f64) ! {
 
 pub fn default_window_class() string {
 	debug := buildcfg.mode_string in ['Debug', 'ReleaseSafe']
-	$if linux {
-		return if debug { 'com.witty_terminal.witty-debug' } else { 'com.witty_terminal.witty' }
-	} $else {
-		return if debug { 'com.alexander.witty-debug' } else { 'com.alexander.witty' }
-	}
+	return if debug { 'com.witty_terminal.witty-debug' } else { 'com.witty_terminal.witty' }
 }
 
 fn config_load_failure(err IError) configpkg.Config {
@@ -98,8 +140,11 @@ fn window_ready(_ voidptr) {
 	}
 	app.ready = true
 	app.started = true
+	detect_runtime_renderer_fallback(mut app)
 	app.core.focus_event(true)
-	identify_window(app.runtime.config.class or { default_window_class() })
+	identify_window_with_instance(app.runtime.config.class or { default_window_class() },
+		app.runtime.config.x11_instance_name or { 'witty' })
+	configure_window_background(&app.runtime.config)
 	app.new_tab(none) or {
 		app.failure = err
 		quit_window()
@@ -108,7 +153,14 @@ fn window_ready(_ voidptr) {
 	if app.screenshot != '' {
 		ui.after(10, capture_timeout)
 	}
-	if text := config_diagnostics(&app.runtime.config) {
+	if summary := app.runtime.config.untrusted_summary() {
+		app.dialog = Dialog{
+			title:   'Untrusted configuration'
+			message: summary
+			button:  'Trust & Reload'
+			action:  .trust_config
+		}
+	} else if text := config_diagnostics(&app.runtime.config) {
 		app.dialog = Dialog{ title: 'Configuration', message: text }
 	}
 	ui.request_refresh()
@@ -125,6 +177,7 @@ fn config_diagnostics(config &configpkg.Config) ?string {
 fn window_cleanup() {
 	stop_reload_signal()
 	mut app := g_app
+	app.stop_ipc_server()
 	app.ready = false
 	$if macos {
 		stop_window_presentation()
@@ -153,7 +206,7 @@ fn wakeup(_ voidptr) {
 }
 
 fn (mut app App) reload_config_from_signal() {
-	_ = app.app_action(apprt.RuntimeAction{
+	reloaded := app.app_action(apprt.RuntimeAction{
 		action: .reload_config
 		target: apprt.Target(apprt.AppTarget{})
 		data:   apprt.ActionValue(apprt.ReloadConfig{ soft: false })
@@ -161,11 +214,15 @@ fn (mut app App) reload_config_from_signal() {
 		log.warn('config reload on SIGUSR2 failed: ${err}')
 		false
 	}
+	if reloaded {
+		ui.request_refresh()
+	}
 }
 
 fn build_screen() ui.Element {
 	mut app := g_app
 	if app.ready {
+		app.drain_ipc_actions()
 		if consume_reload_signal() {
 			app.reload_config_from_signal()
 		}
@@ -173,6 +230,15 @@ fn build_screen() ui.Element {
 		app.core.tick(mut app.runtime) or { log.error('terminal update failed: ${err}') }
 	}
 	return app.screen(ui.bounds())
+}
+
+fn (mut app App) drain_ipc_actions() {
+	actions := app.ipc_server.drain_actions()
+	for action in actions {
+		app.new_window_with_args(action.new_window.arguments) or {
+			log.warn('failed to handle IPC new_window: ${err}')
+		}
+	}
 }
 
 fn (mut app App) confirm_close() {
@@ -201,6 +267,24 @@ fn (mut app App) new_window(parent ?&Pane) ! {
 			}
 		}
 	}
+	app.spawn_window_process(args)!
+}
+
+fn (mut app App) new_window_with_args(ipc_args ?[]string) ! {
+	$if vinix ? {
+		return error('Open another Witty window from the Vinix launcher')
+	}
+	mut args := []string{}
+	if command := ipc_args {
+		if command.len > 0 {
+			args << '-e'
+			args << command
+		}
+	}
+	app.spawn_window_process(args)!
+}
+
+fn (mut app App) spawn_window_process(args []string) ! {
 	executable := os.executable()
 	mut child := os.new_process(executable)
 	child.set_args(args)

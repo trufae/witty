@@ -69,9 +69,16 @@ fn (d Driver) add_package(mut deps NativeDeps, name string, system_name string, 
 // renderer options. Static archive paths are retained for libtool composition.
 pub fn (d Driver) build_native_dependencies(vt_only bool) !NativeDeps {
 	mut native_arguments := d.cfg.sdk_arguments()!
-	if d.links_native_shared_library() {
-		// The archives are linked into a shared library for TinyCC.
+	if d.cfg.target.os != 'windows' && !d.cfg.target.wasm() {
+		// Keep native archives position-independent across C and FastC backends so
+		// shared libraries (libwitty-vt, libwitty) and PIE executables link cleanly.
 		native_arguments << '-fPIC'
+		if !d.cfg.target.darwin() && d.cfg.mode in [.release_fast, .release_small] {
+			native_arguments << ['-ffunction-sections', '-fdata-sections']
+			if d.cfg.strip {
+				native_arguments << '-fno-asynchronous-unwind-tables'
+			}
+		}
 	}
 	cc := NativeCompileOptions{
 		compiler:  d.cfg.target_tool('CC', 'clang')
@@ -246,14 +253,13 @@ pub fn (d Driver) build_native_dependencies(vt_only bool) !NativeDeps {
 			}
 		}
 	}
-	if d.cfg.target.darwin() && d.cfg.i18n {
-		deps.archives << d.compile_native('intl', native_libintl.source_root(d.cfg.root),
-			native_libintl.sources[..], cc, native_libintl.flags(d.cfg.root))!
-	}
 	// libwitty-vt links the V runtime's collector after the app: compile it with the
 	// native libraries instead of alone at the end.
 	if !vt_only && d.overlaps_vt_with_app() { d.runtime_archive()! }
 	d.flush_native_batch()!
+	if d.cfg.target.darwin() && d.cfg.i18n {
+		d.add_darwin_libintl(mut deps, cc)!
+	}
 	if !pinned {
 		d.generate_help_strings()!
 		deps.defines << 'generated_help_strings'
@@ -261,10 +267,43 @@ pub fn (d Driver) build_native_dependencies(vt_only bool) !NativeDeps {
 	return deps
 }
 
+fn (d Driver) add_darwin_libintl(mut deps NativeDeps, cc NativeCompileOptions) ! {
+	source_dir := native_libintl.source_root(d.cfg.root)
+	if d.cfg.system_libraries['libintl'] || os.getenv('WITTY_SYSTEM_LIBINTL') == '1'
+		|| !os.is_dir(source_dir) {
+		if pkg_config_exists(d.cfg.root, 'intl') {
+			deps.link_flags << checked_process(d.cfg.root, ['pkg-config', '--libs', 'intl'])!.trim_space().split(' ').filter(it.len > 0)
+			deps.compiler_flags << checked_process(d.cfg.root, ['pkg-config', '--cflags', 'intl'])!.trim_space().split(' ').filter(it.len > 0)
+			deps.defines << 'system_libintl'
+			return
+		}
+		prefix := native_libintl.system_gettext_prefix()
+		if prefix.len > 0 {
+			deps.compiler_flags << '-I' + os.join_path(prefix, 'include')
+			deps.link_flags << native_libintl.link_flags(os.join_path(prefix, 'lib'), d.cfg.target.os)
+			deps.defines << 'system_libintl'
+			return
+		}
+		return error('system libintl requested or thirdparty/libintl missing, but libintl.dylib was not found')
+	}
+	dylib := native_libintl.build(d.cfg.root, cc.compiler, cc.arguments, d.native_dir())!
+	deps.link_flags << native_libintl.link_flags(os.dir(dylib), d.cfg.target.os)
+	deps.link_flags << '-Wl,-rpath,@loader_path/../lib'
+}
+
 pub fn (d Driver) build_simd(options NativeCompileOptions) ![]string {
 	root := os.join_path(d.cfg.root, 'simd', 'native')
-	include := ['-I' + root, '-I' + os.join_path(root, 'highway'),
-		'-I' + os.join_path(root, 'simdutf'), '-I' + os.join_path(root, 'utfcpp', 'source')]
+	mut include := ['-I' + root, '-I' + os.join_path(root, 'utfcpp', 'source')]
+	if d.cfg.system_libraries['highway'] {
+		include << checked_process(d.cfg.root, ['pkg-config', '--cflags', 'libhwy'])!.trim_space().split(' ').filter(it.len > 0)
+	} else {
+		include << '-I' + os.join_path(root, 'highway')
+	}
+	if d.cfg.system_libraries['simdutf'] {
+		include << checked_process(d.cfg.root, ['pkg-config', '--cflags', 'simdutf'])!.trim_space().split(' ').filter(it.len > 0)
+	} else {
+		include << '-I' + os.join_path(root, 'simdutf')
+	}
 	mut flags := include.clone()
 	flags << '-std=c++17'
 	if d.cfg.target.arch == 'x86_64' { flags << ['-DHWY_DISABLED_TARGETS=472', '-Wno-psabi'] }

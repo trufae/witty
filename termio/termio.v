@@ -296,18 +296,18 @@ pub fn (mut t Termio) init(opts TermioOpts) ! {
 	size := opts.size
 	grid := size.grid()
 	mut term := terminal.Terminal.init(terminal.Options{
-		cols: u16(grid.columns)
-		rows: u16(grid.rows)
+		cols:           u16(grid.columns)
+		rows:           u16(grid.rows)
 		max_scrollback: uint(opts.full_config.scrollback_limit)
-		colors: terminal.Colors{
+		colors:         terminal.Colors{
 			background: terminal.DynamicRGB.init(opts.config.background)
 			foreground: terminal.DynamicRGB.init(opts.config.foreground)
-			cursor: if cursor := opts.config.cursor_color {
+			cursor:     if cursor := opts.config.cursor_color {
 				terminal.DynamicRGB.init(cursor)
 			} else {
 				terminal.dynamic_rgb_unset
 			}
-			palette: terminal.DynamicPalette.init(opts.config.palette)
+			palette:    terminal.DynamicPalette.init(opts.config.palette)
 		}
 	})!
 	// Setup our initial grapheme cluster support if enabled.
@@ -344,18 +344,18 @@ pub fn (mut t Termio) init(opts TermioOpts) ! {
 	}
 	t.renderer_state.terminal_ = &t.terminal
 	handler := StreamHandler{
-		size: &t.size
-		terminal: &t.terminal
-		termio_mailbox: &t.mailbox
-		surface_mailbox: t.surface_mailbox
-		renderer_state: t.renderer_state
-		renderer_wakeup: t.renderer_wakeup
-		renderer_mailbox: t.renderer_mailbox
+		size:                    &t.size
+		terminal:                &t.terminal
+		termio_mailbox:          &t.mailbox
+		surface_mailbox:         t.surface_mailbox
+		renderer_state:          t.renderer_state
+		renderer_wakeup:         t.renderer_wakeup
+		renderer_mailbox:        t.renderer_mailbox
 		osc_color_report_format: t.config.osc_color_report_format
-		clipboard_write: t.config.clipboard_write
-		enquiry_response: t.config.enquiry_response
-		default_cursor_style: t.config.cursor_style
-		default_cursor_blink: t.config.cursor_blink
+		clipboard_write:         t.config.clipboard_write
+		enquiry_response:        t.config.enquiry_response
+		default_cursor_style:    t.config.cursor_style
+		default_cursor_blink:    t.config.cursor_blink
 	}
 	t.terminal_stream = terminal.Stream.init_alloc[StreamHandler](voidptr(1), handler)
 }
@@ -439,7 +439,7 @@ pub:
 pub struct DerivedConfig {
 pub mut:
 	osc_color_report_format configpkg.OSCColorReportFormat = .format_16_bit
-	clipboard_write         configpkg.ClipboardAccess = .allow
+	clipboard_write         configpkg.ClipboardAccess      = .allow
 	enquiry_response        string
 	cursor_style            terminal.CursorStyle = .block
 	cursor_blink            ?bool
@@ -465,21 +465,21 @@ pub fn DerivedConfig.init(config &configpkg.Config) !DerivedConfig {
 		palette[i] = color.to_terminal_rgb()
 	}
 	return DerivedConfig{
-		palette: palette
-		foreground: config.foreground.to_terminal_rgb()
-		background: config.background.to_terminal_rgb()
-		cursor_color: if cursor_color := config.cursor_color {
+		palette:                 palette
+		foreground:              config.foreground.to_terminal_rgb()
+		background:              config.background.to_terminal_rgb()
+		cursor_color:            if cursor_color := config.cursor_color {
 			cursor_color.to_terminal_rgb()
 		} else {
 			none
 		}
-		image_storage_limit: int(config.image_storage_limit)
-		cursor_style: config.cursor_style
-		cursor_blink: config.cursor_style_blink
+		image_storage_limit:     int(config.image_storage_limit)
+		cursor_style:            config.cursor_style
+		cursor_blink:            config.cursor_style_blink
 		osc_color_report_format: config.osc_color_report_format
-		clipboard_write: config.clipboard_write
-		enquiry_response: config.enquiry_response.clone()
-		conditional_state: config.conditional_state
+		clipboard_write:         config.clipboard_write
+		enquiry_response:        config.enquiry_response.clone()
+		conditional_state:       config.conditional_state
 	}
 }
 
@@ -841,21 +841,62 @@ pub fn (mut t Termio) process_output(buf []u8) {
 	t.process_output_locked(buf, true)
 }
 
-// process_output_batch processes a drained batch of PTY output under a single
-// renderer_state.mutex lock and coalesces renderer_wakeup to once per batch.
+pub const vt_lock_slice_bytes = 524288
+
+// process_output_batch processes a drained batch of PTY output in bounded
+// renderer_state.mutex slices and coalesces renderer_wakeup to once per batch.
 pub fn (mut t Termio) process_output_batch(buf []u8) {
 	if buf.len == 0 {
 		return
 	}
-	{
-		t.renderer_state.mutex.lock()
-		defer {
-			t.renderer_state.mutex.unlock()
-		}
-		t.process_output_locked(buf, false)
+	t.process_output_chunked(buf, true)
+}
+
+// process_output_chunked processes buf in bounded critical sections when the
+// inspector is inactive so Renderer.update_frame_critical is never stalled
+// across multi-megabyte batches.
+fn (mut t Termio) process_output_chunked(buf []u8, notify_render bool) {
+	if buf.len == 0 {
+		return
 	}
-	t.terminal_stream.handler.queue_render() or {
-		panic('unreachable: renderer wakeup failed while processing output batch: ${err}')
+	if !isnil(t.renderer_state.inspector) || buf.len <= vt_lock_slice_bytes {
+		t.renderer_state.mutex.lock()
+		t.process_output_locked(buf, false)
+		t.renderer_state.mutex.unlock()
+	} else {
+		mut offset := 0
+		for offset < buf.len {
+			remaining := buf.len - offset
+			chunk_len := if remaining < vt_lock_slice_bytes {
+				remaining
+			} else {
+				vt_lock_slice_bytes
+			}
+			slice := unsafe { (&u8(buf.data) + offset).vbytes(chunk_len) }
+			t.renderer_state.mutex.lock()
+			t.process_output_locked(slice, false)
+			t.renderer_state.mutex.unlock()
+			offset += chunk_len
+		}
+	}
+	if notify_render {
+		t.terminal_stream.handler.queue_render() or {
+			panic('unreachable: renderer wakeup failed while processing output batch: ${err}')
+		}
+	}
+}
+
+@[inline]
+fn (mut t Termio) reset_cursor_blink_throttled() {
+	// Whenever a character is typed, we ensure the cursor is in the
+	// non-blink state so it is rendered if visible. If we're under HEAVY
+	// read load, we don't want to send a ton of these so we use a timer
+	// under the covers (500ms throttle).
+	now := i64(time.sys_mono_now())
+	if t.last_cursor_reset < 0 || (now - t.last_cursor_reset) > (500 * i64(time.millisecond)) {
+		t.last_cursor_reset = now
+		_ = t.renderer_mailbox.push(renderer.RendererMessage(renderer.ResetCursorBlinkMessage{}),
+			datastruct.blocking_queue_instant)
 	}
 }
 
@@ -868,16 +909,7 @@ fn (mut t Termio) process_output_locked(buf []u8, wake_inside_lock bool) {
 		}
 	}
 
-	// Whenever a character is typed, we ensure the cursor is in the
-	// non-blink state so it is rendered if visible. If we're under HEAVY
-	// read load, we don't want to send a ton of these so we use a timer
-	// under the covers (500ms throttle).
-	now := i64(time.sys_mono_now())
-	if t.last_cursor_reset < 0 || (now - t.last_cursor_reset) > (500 * i64(time.millisecond)) {
-		t.last_cursor_reset = now
-		_ = t.renderer_mailbox.push(renderer.RendererMessage(renderer.ResetCursorBlinkMessage{}),
-			datastruct.blocking_queue_instant)
-	}
+	t.reset_cursor_blink_throttled()
 
 	// If the inspector is active, use Ghostty's slow path: process a byte at a
 	// time, record each raw action with pre-dispatch terminal state, and then
@@ -896,6 +928,15 @@ fn (mut t Termio) process_output_locked(buf []u8, wake_inside_lock bool) {
 
 	// If our stream handling caused messages to be sent to the mailbox
 	// thread, then we need to wake it up so that it processes them.
+	if t.terminal_stream.handler.termio_messaged {
+		t.terminal_stream.handler.termio_messaged = false
+		t.mailbox.notify()
+	}
+}
+
+@[inline]
+fn (mut t Termio) process_output_locked_no_cursor(buf []u8) {
+	t.terminal_stream.next_slice(buf) or { log.error('error processing terminal data: ${err}') }
 	if t.terminal_stream.handler.termio_messaged {
 		t.terminal_stream.handler.termio_messaged = false
 		t.mailbox.notify()

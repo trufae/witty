@@ -1029,9 +1029,9 @@ const config_template = $embed_file('config-template').to_string()
 // will result in `foo=baz` being passed to the launched commands.
 //
 // These environment variables will override any existing environment
-// variables set by Witty. For example, if you set `GHOSTTY_RESOURCES_DIR`
-// then the value you set here will override the value Witty typically
-// automatically injects.
+// variables set by Witty. For example, if you set `WITTY_RESOURCES_DIR`
+// (or the legacy fallback `GHOSTTY_RESOURCES_DIR`) then the value you set
+// here will override the value Witty typically automatically injects.
 //
 // These environment variables _will not_ be passed to commands run by Witty
 // for other purposes, like `open` or `xdg-open` used to open URLs in your
@@ -1183,7 +1183,7 @@ const config_template = $embed_file('config-template').to_string()
 //
 // On X11, this controls the class field of the `WM_CLASS` property.
 //
-// The default is `com.alexander.witty`.
+// The default is `com.witty_terminal.witty`.
 //
 // This controls the instance name field of the `WM_CLASS` X11 property when
 // running under X11. It has no effect otherwise.
@@ -4035,6 +4035,10 @@ pub mut:
 	replay_steps []ReplayStep
 	// Storage backing converted enum strings borrowed through the C API.
 	capi_strings map[string]string
+	// File sources loaded during config resolution and untrusted sources gated by security.TrustStore.
+	loaded_sources    map[string][]u8
+	untrusted_sources map[string]UntrustedConfigSource
+	cli_config_files  map[string]bool
 }
 
 // MacOSDockDropBehavior controls behavior when dropping onto the macOS dock.
@@ -4887,6 +4891,9 @@ pub fn (c Config) clone() Config {
 	// C API string caches contain pointers into the source configuration and must
 	// never be shared by a clone. They are rebuilt lazily on first access.
 	result.capi_strings = map[string]string{}
+	result.loaded_sources = c.loaded_sources.clone()
+	result.untrusted_sources = c.untrusted_sources.clone()
+	result.cli_config_files = c.cli_config_files.clone()
 	if cmd := c.command {
 		result.command = cmd.clone()
 	}
@@ -7250,6 +7257,7 @@ pub fn Config.load_argv(argv []string) !Config {
 			c.load_default_files()!
 			c.load_xdg_terminal_exec_args(command_args)
 			c.load_recursive_files()!
+			c.apply_default_trust_gate()
 			c.finalize()!
 			return c
 		}
@@ -7271,32 +7279,42 @@ pub fn Config.load_args(args []string) !Config {
 		c = cli_only
 	}
 	c.load_recursive_files()!
+	c.apply_default_trust_gate()
 	c.finalize()!
 	return c
 }
 
 // load_default_files reads the platform's default configuration paths in the
-// same order as Witty's Config.loadDefaultFiles. If no default file exists,
-// it creates Witty's commented starter template at the preferred location.
+// same order as Witty's Config.loadDefaultFiles. Both `witty/config` and
+// `witty/config.witty` are loaded in deterministic order (`config` base, then
+// `config.witty` override). If no default file exists, it creates Witty's
+// commented starter template at the preferred location.
 pub fn (mut c Config) load_default_files() ! {
-	legacy_xdg_path := legacy_default_xdg_path()!
-	previous_xdg_path := previous_default_xdg_path()!
+	plain_xdg_path := plain_default_xdg_path()!
 	xdg_path := default_xdg_path()!
-	legacy_xdg_action := c.load_optional_file(legacy_xdg_path)
-	previous_xdg_action := c.load_optional_file(previous_xdg_path)
+	plain_xdg_action := c.load_optional_file(plain_xdg_path)
 	preferred_xdg_action := c.load_optional_file(xdg_path)
-	xdg_loaded := legacy_xdg_action != .not_found || previous_xdg_action != .not_found
-		|| preferred_xdg_action != .not_found
+	witty_xdg_loaded := plain_xdg_action != .not_found || preferred_xdg_action != .not_found
+	mut xdg_loaded := witty_xdg_loaded
+	if !witty_xdg_loaded {
+		legacy_xdg_path := legacy_default_xdg_path()!
+		previous_xdg_path := previous_default_xdg_path()!
+		legacy_xdg_action := c.load_optional_file(legacy_xdg_path)
+		previous_xdg_action := c.load_optional_file(previous_xdg_path)
+		xdg_loaded = legacy_xdg_action != .not_found || previous_xdg_action != .not_found
+	}
 	$if macos {
-		legacy_app_support_path := legacy_default_app_support_path()!
-		previous_app_support_path := previous_default_app_support_path()!
 		app_support_path := default_app_support_path()!
-		legacy_app_support_action := c.load_optional_file(legacy_app_support_path)
-		previous_app_support_action := c.load_optional_file(previous_app_support_path)
 		preferred_app_support_action := c.load_optional_file(app_support_path)
-		app_support_loaded := legacy_app_support_action != .not_found
-			|| previous_app_support_action != .not_found
-			|| preferred_app_support_action != .not_found
+		mut app_support_loaded := preferred_app_support_action != .not_found
+		if !app_support_loaded && !witty_xdg_loaded {
+			legacy_app_support_path := legacy_default_app_support_path()!
+			previous_app_support_path := previous_default_app_support_path()!
+			legacy_app_support_action := c.load_optional_file(legacy_app_support_path)
+			previous_app_support_action := c.load_optional_file(previous_app_support_path)
+			app_support_loaded = legacy_app_support_action != .not_found
+				|| previous_app_support_action != .not_found
+		}
 		if !app_support_loaded && !xdg_loaded {
 			write_config_template(app_support_path) or {}
 		}
@@ -7357,8 +7375,10 @@ pub fn (mut c Config) load_cli_args(args []string) ! {
 		return
 	}
 	mut iter := cli_args.ArgsIterator.new(args)
+	pre_cli_count := c.config_file.items.len
 	c.load_iter_internal(mut iter, true)
 	c.expand_paths(os.getwd())!
+	c.record_cli_config_files(pre_cli_count)
 }
 
 // load_iter loads configuration from any translated CLI iterator. Iterator
@@ -7502,6 +7522,7 @@ fn (mut c Config) load_file_result(path string) ! {
 		file.close()
 	}
 	content := io.read_all(reader: file)!
+	c.loaded_sources[path] = content.clone()
 	c.load_string_with_path(content.bytestr(), path)
 	c.expand_paths(os.dir(path))!
 }
@@ -7571,6 +7592,7 @@ pub fn (mut c Config) load_recursive_files() ! {
 			return err
 		}
 		file.close()
+		c.loaded_sources[path] = content.clone()
 		c.load_string_with_path(content.bytestr(), path)
 		c.expand_paths(os.dir(path))!
 	}
@@ -9052,6 +9074,13 @@ fn (mut c Config) apply_kv(key string, value string) {
 			}
 		}
 		else {
+			if key.starts_with('gtk-') {
+				// Ghostty GTK-only options (such as gtk-toolbar-style or
+				// gtk-custom-css) should warn cleanly during migration rather
+				// than blocking startup with a configuration error dialog.
+				log.warn('ignoring unsupported Ghostty GTK setting "${key}"')
+				return
+			}
 			// Config's reflected CLI parser reports unknown fields as a
 			// diagnostic. Platform-specific fields are still present in Config,
 			// so silently accepting a misspelling would diverge from Witty and
@@ -9112,7 +9141,8 @@ fn is_config_key(key string) bool {
 	$for field in Config.fields {
 		if field.name == normalized_key
 			&& field.name !in ['diagnostics', 'conditional_state', 'conditional_set', 'replay_steps',
-				'xdg_terminal_exec', 'capi_strings'] {
+				'xdg_terminal_exec', 'capi_strings', 'loaded_sources', 'untrusted_sources',
+				'cli_config_files'] {
 			return true
 		}
 	}
@@ -9926,6 +9956,7 @@ fn editable_config_path_candidates() ![]string {
 		paths << legacy_default_app_support_path()!
 	}
 	paths << default_xdg_path()!
+	paths << plain_default_xdg_path()!
 	paths << previous_default_xdg_path()!
 	paths << legacy_default_xdg_path()!
 	return paths
@@ -9956,6 +9987,13 @@ pub fn default_xdg_path() !string {
 	})
 }
 
+// plain_default_xdg_path returns Witty's base XDG configuration path (`witty/config`).
+pub fn plain_default_xdg_path() !string {
+	return internal_os.config(internal_os.Options{
+		subdir: os.join_path('witty', 'config')
+	})
+}
+
 fn previous_default_xdg_path() !string {
 	return internal_os.config(internal_os.Options{
 		subdir: os.join_path('ghostty', 'config.ghostty')
@@ -9969,15 +10007,16 @@ pub fn legacy_default_xdg_path() !string {
 	})
 }
 
-// preferred_xdg_path prefers the current non-empty configuration, then the
-// legacy non-empty configuration, and otherwise returns the current path.
+// preferred_xdg_path prefers the current non-empty configuration, then `witty/config`,
+// then the legacy non-empty configuration, and otherwise returns the current path.
 pub fn preferred_xdg_path() !string {
 	path := default_xdg_path()!
 	if mut file := open(path) {
 		file.close()
 		return path
 	}
-	for fallback in [previous_default_xdg_path()!, legacy_default_xdg_path()!] {
+	for fallback in [plain_default_xdg_path()!, previous_default_xdg_path()!,
+		legacy_default_xdg_path()!] {
 		if mut file := open(fallback) {
 			file.close()
 			return fallback

@@ -745,3 +745,66 @@ fn test_render_state_update_flattened_highlights() {
 	assert state.row_data[2].dirty
 	assert state.dirty == .partial
 }
+
+fn test_render_state_dirty_row_range_and_clean_skip() ! {
+	mut t := Terminal.init(Options{ cols: 10, rows: 5 })!
+	defer { t.deinit() }
+	mut s := t.vt_stream()
+	defer { s.deinit() }
+	mut state := RenderState.empty()
+	defer { state.deinit() }
+
+	// Park cursor on row 2 before establishing clean baseline so moving off row 0
+	// doesn't dirty row 0 on the partial-update step.
+	s.next_slice('\x1b[3;1H'.bytes())!
+	state.update(mut t)
+	assert state.dirty == .full
+	assert (state.dirty_row_range() or { [u16(99), 99]! }) == [u16(0), 4]!
+
+	state.dirty = .false_
+	for mut r in state.row_data {
+		r.dirty = false
+	}
+	// Clean frame stays .false_ and dirty_row_range returns none.
+	state.update(mut t)
+	assert state.dirty == .false_
+	assert state.dirty_row_range() == none
+
+	// Dirty only row 2 and row 3; range should be [2, 3].
+	s.next_slice('A\x1b[4;2HB'.bytes())!
+	state.update(mut t)
+	assert state.dirty == .partial
+	assert !state.row_data[0].dirty
+	assert !state.row_data[1].dirty
+	assert state.row_data[2].dirty
+	assert state.row_data[3].dirty
+	assert !state.row_data[4].dirty
+	assert (state.dirty_row_range() or { [u16(99), 99]! }) == [u16(2), 3]!
+}
+
+fn test_render_state_fast_clean_clears_selection_when_dropped() ! {
+	mut t := Terminal.init(Options{ cols: 10, rows: 4 })!
+	defer { t.deinit() }
+	mut screen := t.screens.active
+	p1 := screen.pages.pin(Point.new(.active, Coordinate{ x: 1, y: 1 })) or { panic('no pin') }
+	p2 := screen.pages.pin(Point.new(.active, Coordinate{ x: 4, y: 1 })) or { panic('no pin') }
+	screen.select(Selection.init(p1, p2, false))!
+
+	mut state := RenderState.empty()
+	defer { state.deinit() }
+	state.update(mut t)
+	assert (state.row_data[1].selection or { [u16(0), 0]! }) == [u16(1), 4]!
+
+	// Reset render dirty state and drop s.selection directly without dirtying
+	// screen flags so fast_clean runs on the next RenderState.update.
+	state.dirty = .false_
+	for mut r in state.row_data {
+		r.dirty = false
+	}
+	screen.selection = none
+	state.update(mut t)
+	assert state.row_data[1].selection == none
+	assert state.row_data[1].dirty
+	assert state.dirty == .partial
+	assert (state.dirty_row_range() or { [u16(99), 99]! }) == [u16(1), 1]!
+}

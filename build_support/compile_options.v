@@ -19,7 +19,11 @@ pub enum Artifact {
 // These values describe the compile being scheduled, rather than the build
 // driver's own compiler mode.
 pub fn compile_options(root string, mode Mode, artifact Artifact, explicit_version ?string) ![]string {
-	version := if value := explicit_version { value } else { detect_version(root, '1.3.0')! }
+	version := if value := explicit_version {
+		value
+	} else {
+		detect_version(root, read_version_file(root)!)!
+	}
 	parsed := semver.from(version)!
 	git := detect_git_version(root) or {
 		GitVersion{
@@ -54,4 +58,11 @@ pub fn compile_options(root string, mode Mode, artifact Artifact, explicit_versi
 	}
 
 	return args
+}
+
+pub fn linux_wayland_options(enabled bool) []string {
+	if !enabled {
+		return []string{}
+	}
+	return ['-d', 'sokol_wayland']
 }

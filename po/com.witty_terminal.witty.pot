@@ -1,0 +1,208 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) 2024-2025 Mitchell Hashimoto, Ghostty contributors
+# Copyright (C) 2026 Witty Terminal Contributors
+# This file is distributed under the same license as the com.witty_terminal.witty package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, YEAR.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: com.witty_terminal.witty\n"
+"Report-Msgid-Bugs-To: https://github.com/witty-terminal/witty/issues\n"
+"POT-Creation-Date: 2025-07-22 17:18+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language-Team: LANGUAGE <LL@li.org>\n"
+"Language: \n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgid "Change Terminal Title"
+msgstr ""
+
+msgid "Leave blank to restore the default title."
+msgstr ""
+
+msgid "Cancel"
+msgstr ""
+
+msgid "OK"
+msgstr ""
+
+msgid "Configuration Errors"
+msgstr ""
+
+msgid ""
+"One or more configuration errors were found. Please review the errors below, "
+"and either reload your configuration or ignore these errors."
+msgstr ""
+
+msgid "Ignore"
+msgstr ""
+
+msgid "Reload Configuration"
+msgstr ""
+
+msgid "Split Up"
+msgstr ""
+
+msgid "Split Down"
+msgstr ""
+
+msgid "Split Left"
+msgstr ""
+
+msgid "Split Right"
+msgstr ""
+
+msgid "Execute a command…"
+msgstr ""
+
+msgid "Copy"
+msgstr ""
+
+msgid "Paste"
+msgstr ""
+
+msgid "Clear"
+msgstr ""
+
+msgid "Reset"
+msgstr ""
+
+msgid "Split"
+msgstr ""
+
+msgid "Change Title…"
+msgstr ""
+
+msgid "Tab"
+msgstr ""
+
+msgid "New Tab"
+msgstr ""
+
+msgid "Close Tab"
+msgstr ""
+
+msgid "Window"
+msgstr ""
+
+msgid "New Window"
+msgstr ""
+
+msgid "Close Window"
+msgstr ""
+
+msgid "Config"
+msgstr ""
+
+msgid "Open Configuration"
+msgstr ""
+
+msgid "Command Palette"
+msgstr ""
+
+msgid "Terminal Inspector"
+msgstr ""
+
+msgid "About Witty"
+msgstr ""
+
+msgid "Quit"
+msgstr ""
+
+msgid "Authorize Clipboard Access"
+msgstr ""
+
+msgid ""
+"An application is attempting to read from the clipboard. The current "
+"clipboard contents are shown below."
+msgstr ""
+
+msgid "Deny"
+msgstr ""
+
+msgid "Allow"
+msgstr ""
+
+msgid "Remember choice for this split"
+msgstr ""
+
+msgid "Reload configuration to show this prompt again"
+msgstr ""
+
+msgid ""
+"An application is attempting to write to the clipboard. The current "
+"clipboard contents are shown below."
+msgstr ""
+
+msgid "Warning: Potentially Unsafe Paste"
+msgstr ""
+
+msgid ""
+"Pasting this text into the terminal may be dangerous as it looks like some "
+"commands may be executed."
+msgstr ""
+
+msgid "Close"
+msgstr ""
+
+msgid "Quit Witty?"
+msgstr ""
+
+msgid "Close Window?"
+msgstr ""
+
+msgid "Close Tab?"
+msgstr ""
+
+msgid "Close Split?"
+msgstr ""
+
+msgid "All terminal sessions will be terminated."
+msgstr ""
+
+msgid "All terminal sessions in this window will be terminated."
+msgstr ""
+
+msgid "All terminal sessions in this tab will be terminated."
+msgstr ""
+
+msgid "The currently running process in this split will be terminated."
+msgstr ""
+
+msgid "Copied to clipboard"
+msgstr ""
+
+msgid "Cleared clipboard"
+msgstr ""
+
+msgid "Command Succeeded"
+msgstr ""
+
+msgid "Command Failed"
+msgstr ""
+
+msgid "Main Menu"
+msgstr ""
+
+msgid "View Open Tabs"
+msgstr ""
+
+msgid "New Split"
+msgstr ""
+
+msgid ""
+"⚠️ You're running a debug build of Witty! Performance will be degraded."
+msgstr ""
+
+msgid "Reloaded the configuration"
+msgstr ""
+
+msgid "Witty Developers"
+msgstr ""
+
+msgid "Witty: Terminal Inspector"
+msgstr ""
