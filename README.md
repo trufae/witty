@@ -6,6 +6,20 @@ Website and documentation: [https://witty-terminal.github.io/](https://witty-ter
 
 <img width="749" height="491" alt="Witty showing its build configuration and recent commits" src="https://witty-terminal.github.io/images/witty.png" />
 
+## radare2 graph scrolling
+
+On an Apple M5 Max running macOS 27.2, Witty cut median terminal response time by **23%** and CPU time per update by **51%** while scrolling a live radare2 6.2.6 `VV` graph. Witty had a lower median and higher burst rate than Ghostty in this run. Ghostty had a lower P95 and used less CPU.
+
+| Terminal | Median reply | P95 reply | CPU per update | Live burst |
+| --- | ---: | ---: | ---: | ---: |
+| Witty [92885d59](https://github.com/witty-terminal/witty/commit/92885d5919972df3dff8a0c387c809a02541ce2c) | 208 µs | 263 µs | 2.55 ms | 2,394 updates/s |
+| Witty [b75b35fb](https://github.com/witty-terminal/witty/commit/b75b35fb5a98fe3f414f13787e6434f044bd949b) | 161 µs | 236 µs | 1.25 ms | 3,022 updates/s |
+| Ghostty 1.4.0 | 169 µs | 219 µs | 1.04 ms | 2,914 updates/s |
+
+Four rounds at 214 × 55 cells used matching graph output. Reply timing starts after r2 generates an update and ends when the terminal reports the cursor position. Burst rates include r2's work. Neither measurement tracks visible FPS. Each terminal had the lower median in two of the four rounds. The small overall lead varied with system load.
+
+[Six-app comparison](https://witty-terminal.github.io/benchmarks/#r2-performance) · [Method, scripts and timings](tools/bench/interactive/README.md)
+
 ## Building on Linux
 
 Witty uses V UI for its Linux desktop interface. Install `make` and the Linux dependencies from CI, and build V from an upstream source checkout. [V compiler setup](.github/scripts/install-v.sh) · [Linux dependencies](.github/workflows/ci.yml)
