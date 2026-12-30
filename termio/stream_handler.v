@@ -358,6 +358,14 @@ fn log_sgr_error(attr terminal.SgrAttribute, err IError) {
 }
 
 @[inline]
+pub fn (mut self StreamHandler) vt_set_sgr_raw(params []u16, param_count int, params_sep terminal.SepList) !bool {
+	return self.terminal.screens.active.apply_sgr_raw(params, param_count, params_sep) or {
+		log.warn('error setting raw SGR attributes: ${err}')
+		true
+	}
+}
+
+@[inline]
 pub fn (mut self StreamHandler) vt_set_attribute(attr terminal.SgrAttribute) ! {
 	match attr {
 		terminal.SgrUnknown {

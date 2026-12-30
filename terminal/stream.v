@@ -584,6 +584,7 @@ pub:
 // The source dispatches on a comptime key; V has no dependent comptime
 // parameters, so the key is a runtime enum and the value a sum type.
 const stream_cp_scratch_len = 65536
+const stream_unsupported_log_slots = 64
 
 pub struct Stream[H] {
 pub mut:
@@ -591,8 +592,42 @@ pub mut:
 	parser      Parser
 	utf8decoder UTF8Decoder
 mut:
-	cp_scratch  []u32
-	sgr_scratch []SgrAttribute
+	cp_scratch           []u32
+	sgr_scratch          []SgrAttribute
+	unsupported_log_seen [stream_unsupported_log_slots]u64
+}
+
+// unsupported_csi_key builds a stable non-zero key for deduplicating unsupported
+// CSI diagnostics in Stream.log_unsupported_once.
+@[inline]
+pub fn unsupported_csi_key(inter u8, final_byte u8, param u16) u64 {
+	mut h := u64(14695981039346656037)
+	h = (h ^ u64(inter)) * 1099511628211
+	h = (h ^ u64(final_byte)) * 1099511628211
+	h = (h ^ u64(param & 0xFF)) * 1099511628211
+	h = (h ^ u64(param >> 8)) * 1099511628211
+	return if h == 0 { u64(1) } else { h }
+}
+
+// log_unsupported_once records a non-zero diagnostic key in a lock-free
+// 64-slot linear-probe cache. Returns true only the first time the key is seen
+// (or false if already cached or if the table is full).
+@[direct_array_access]
+pub fn (mut self Stream[H]) log_unsupported_once(key u64) bool {
+	norm := if key == 0 { u64(1) } else { key }
+	start := int(norm & u64(stream_unsupported_log_slots - 1))
+	for i in 0 .. stream_unsupported_log_slots {
+		idx := (start + i) & (stream_unsupported_log_slots - 1)
+		existing := self.unsupported_log_seen[idx]
+		if existing == norm {
+			return false
+		}
+		if existing == 0 {
+			self.unsupported_log_seen[idx] = norm
+			return true
+		}
+	}
+	return false
 }
 
 // Stream.init initializes an allocation-free stream. This will preallocate various
@@ -1070,6 +1105,26 @@ fn (mut self Stream[H]) emit_cursor_right(value u16) ! {
 }
 
 @[inline]
+fn stream_has_set_sgr_raw[H]() bool {
+	$for method in H.methods {
+		$if method.name == 'vt_set_sgr_raw' {
+			return true
+		}
+	}
+	return false
+}
+
+@[inline]
+fn (mut self Stream[H]) emit_sgr_raw(params []u16, param_count int, params_sep SepList) !bool {
+	$for method in H.methods {
+		$if method.name == 'vt_set_sgr_raw' {
+			return self.handler.vt_set_sgr_raw(params, param_count, params_sep)!
+		}
+	}
+	return false
+}
+
+@[inline]
 fn stream_has_set_attributes[H]() bool {
 	$for method in H.methods {
 		$if method.name == 'vt_set_attributes' {
@@ -1432,6 +1487,9 @@ fn (mut self Stream[H]) emit_report_pwd(url string) ! {
 // slice clones, matching SgrParser.next() bit-for-bit.
 @[direct_array_access]
 fn (mut self Stream[H]) dispatch_sgr_params(params []u16, param_count int, params_sep SepList) ! {
+	if stream_has_set_sgr_raw[H]() && self.emit_sgr_raw(params, param_count, params_sep)! {
+		return
+	}
 	has_single := stream_has_set_attribute[H]()
 	has_batch_hook := stream_has_set_attributes[H]()
 	if param_count == 5 && params[1] == 2 && params_sep.bits == 0
@@ -1858,6 +1916,118 @@ fn (mut self Stream[H]) dispatch_fast_csi_no_inter(final_byte u8, p_idx int) !bo
 			}
 			return true
 		}
+		`h` {
+			for i in 0 .. p_idx {
+				mode_int := self.parser.params[i]
+				if mode := mode_from_int(mode_int, true) {
+					self.handler.vt(.set_mode, ActionMode{ mode: mode })!
+				} else {
+					self.log_unsupported_once(unsupported_csi_key(0, `h`, mode_int))
+				}
+			}
+			return true
+		}
+		`l` {
+			for i in 0 .. p_idx {
+				mode_int := self.parser.params[i]
+				if mode := mode_from_int(mode_int, true) {
+					self.handler.vt(.reset_mode, ActionMode{ mode: mode })!
+				} else {
+					self.log_unsupported_once(unsupported_csi_key(0, `l`, mode_int))
+				}
+			}
+			return true
+		}
+		else {
+			return false
+		}
+	}
+}
+
+// dispatch_fast_csi_inter handles common single-intermediate CSI commands
+// (?h, ?l, ?n, >c, >q, >m) without constructing borrowed_array/CSIAction structs.
+@[direct_array_access; inline]
+fn (mut self Stream[H]) dispatch_fast_csi_inter(inter u8, final_byte u8, p_idx int) !bool {
+	match inter {
+		`?` {
+			match final_byte {
+				`h` {
+					for i in 0 .. p_idx {
+						mode_int := self.parser.params[i]
+						if mode := mode_from_int(mode_int, false) {
+							self.handler.vt(.set_mode, ActionMode{ mode: mode })!
+						} else {
+							self.log_unsupported_once(unsupported_csi_key(`?`, `h`, mode_int))
+						}
+					}
+					return true
+				}
+				`l` {
+					for i in 0 .. p_idx {
+						mode_int := self.parser.params[i]
+						if mode := mode_from_int(mode_int, false) {
+							self.handler.vt(.reset_mode, ActionMode{ mode: mode })!
+						} else {
+							self.log_unsupported_once(unsupported_csi_key(`?`, `l`, mode_int))
+						}
+					}
+					return true
+				}
+				`n` {
+					if p_idx == 1 {
+						param := self.parser.params[0]
+						if req := req_from_int(param, true) {
+							self.handler.vt(.device_status, ActionDeviceStatus{ request: req })!
+						} else {
+							self.log_unsupported_once(unsupported_csi_key(`?`, `n`, param))
+						}
+					}
+					return true
+				}
+				else {
+					return false
+				}
+			}
+		}
+		`>` {
+			match final_byte {
+				`c` {
+					self.handler.vt(.device_attributes, DeviceAttributeReq.secondary)!
+					return true
+				}
+				`q` {
+					self.handler.vt(.xtversion, ActionVoid{})!
+					return true
+				}
+				`m` {
+					if p_idx == 0 {
+						self.handler.vt(.modify_key_format, ModifyKeyFormat.legacy)!
+						return true
+					}
+					if p_idx > 2 {
+						return true
+					}
+					mut format := match self.parser.params[0] {
+						0 { ModifyKeyFormat.legacy }
+						1 { ModifyKeyFormat.cursor_keys }
+						2 { ModifyKeyFormat.function_keys }
+						4 { ModifyKeyFormat.other_keys_none }
+						else {
+							self.log_unsupported_once(unsupported_csi_key(`>`, `m`, self.parser.params[0]))
+							return true
+						}
+					}
+					if p_idx == 2 && format == .other_keys_none && self.parser.params[1] == 2 {
+						format = .other_keys_numeric
+					}
+					self.handler.vt(.modify_key_format, format)!
+					return true
+				}
+				else {
+					return false
+				}
+			}
+		}
 		else {
 			return false
 		}
@@ -1881,6 +2051,10 @@ fn (mut self Stream[H]) consume_all_escapes(input []u8, start uint) !uint {
 				self.parser.clear()
 				self.parser.params[0] = 0
 				self.parser.params_idx = 1
+				if stream_has_set_sgr_raw[H]() && self.emit_sgr_raw(self.parser.params, 1, SepList{})! {
+					offset += 4
+					continue
+				}
 				if stream_has_set_attributes[H]() && !stream_has_set_attribute[H]() {
 					self.ensure_sgr_scratch(1)
 					self.sgr_scratch[0] = SgrUnset{}
@@ -1960,6 +2134,9 @@ fn (mut self Stream[H]) consume_all_escapes(input []u8, start uint) !uint {
 						self.dispatch_sgr_params(self.parser.params, p_idx, sep_list)!
 					} else if inter_len == 0 && sep_bits == 0 && self.dispatch_fast_csi_no_inter(b,
 						p_idx) or { false } {
+						// Handled directly without constructing CSIAction.
+					} else if inter_len == 1 && sep_bits == 0 && self.dispatch_fast_csi_inter(inter0,
+						b, p_idx) or { false } {
 						// Handled directly without constructing CSIAction.
 					} else if b == u8(`m`) || sep_bits == 0 {
 						intermediates := if inter_len == 0 {
@@ -2976,7 +3153,8 @@ fn (mut self Stream[H]) csi_dispatch(input CSIAction) ! {
 				if mode := mode_from_int(mode_int, ansi_mode) {
 					self.handler.vt(.set_mode, ActionMode{ mode: mode })!
 				} else {
-					// unimplemented mode
+					inter := if ansi_mode { u8(0) } else { u8(`?`) }
+					self.log_unsupported_once(unsupported_csi_key(inter, `h`, mode_int))
 				}
 			}
 		}
@@ -2996,7 +3174,8 @@ fn (mut self Stream[H]) csi_dispatch(input CSIAction) ! {
 				if mode := mode_from_int(mode_int, ansi_mode) {
 					self.handler.vt(.reset_mode, ActionMode{ mode: mode })!
 				} else {
-					// unimplemented mode
+					inter := if ansi_mode { u8(0) } else { u8(`?`) }
+					self.log_unsupported_once(unsupported_csi_key(inter, `l`, mode_int))
 				}
 			}
 		}

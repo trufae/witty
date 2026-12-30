@@ -361,6 +361,13 @@ pub fn (mut self ReadonlyHandler) vt_report_pwd(url string) ! {
 	_ = url
 }
 
+// vt_set_sgr_raw applies semicolon-separated SGR parameters directly to the cursor style.
+// Returns false when any parameter requires the general SgrAttribute fallback path.
+@[inline]
+pub fn (mut self ReadonlyHandler) vt_set_sgr_raw(params []u16, param_count int, params_sep SepList) !bool {
+	return self.terminal.screens.active.apply_sgr_raw(params, param_count, params_sep) or { true }
+}
+
 // vt_set_attribute applies a single SGR attribute to the active cursor style.
 @[inline]
 pub fn (mut self ReadonlyHandler) vt_set_attribute(attr SgrAttribute) ! {

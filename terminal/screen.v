@@ -3261,6 +3261,16 @@ pub fn (mut self Screen) clear_cells(mut page Page, mut row RowData, mut cells [
 		assert left_check + uint(cells.len) <= uint(page.get_cells(row).len)
 	}
 
+	if blank_is_zero && !row.header.styled && !row.header.grapheme && !row.header.hyperlink
+		&& !row.header.kitty_virtual_placeholder {
+		// Fast path: default-styled non-blank row with no side tables can be zeroed contiguously.
+		unsafe { vmemset(cells.data, 0, cells.len * int(sizeof(CellData))) }
+		if cells.len == int(self.pages.cols) {
+			row.header.blank = true
+		}
+		return
+	}
+
 	// If we have managed memory (styles, graphemes, or hyperlinks)
 	// in this row then we go cell by cell and clear them if present.
 	if row.header.grapheme || row.header.hyperlink {
@@ -3330,7 +3340,7 @@ pub fn (mut self Screen) clear_cells(mut page Page, mut row RowData, mut cells [
 	if blank_is_zero {
 		// A default blank is all zero bits in the packed cell array.
 		if cells.len > 0 {
-			unsafe { cells.reset() }
+			unsafe { vmemset(cells.data, 0, cells.len * int(sizeof(CellData))) }
 		}
 		if cells.len == int(self.pages.cols) && !row.header.styled && !row.header.grapheme
 			&& !row.header.hyperlink && !row.header.kitty_virtual_placeholder {
@@ -3689,6 +3699,236 @@ fn (mut self Screen) resize_clear_prompt(redraw osc.Redraw) {
 			}
 		}
 	}
+}
+
+// apply_sgr_raw applies common semicolon-separated SGR parameters directly to
+// the cursor style without constructing SgrAttribute values. Returns false
+// without mutating cursor state when any parameter requires the general parser.
+@[direct_array_access]
+pub fn (mut self Screen) apply_sgr_raw(params []u16, param_count int, params_sep SepList) !bool {
+	if params_sep.bits != 0 || param_count < 0 || param_count > params.len {
+		return false
+	}
+	if param_count == 0 || (param_count == 1 && params[0] == 0) {
+		if self.cursor.style_id == default_style_id && self.cursor.style.default() {
+			return true
+		}
+		self.cursor.style = CellStyle{}
+		self.manual_style_update() or {
+			self.cursor.style = CellStyle{}
+			self.manual_style_update() or { panic('the default style cannot fail') }
+			return err
+		}
+		return true
+	}
+
+	old_style := self.cursor.style
+	mut next_style := old_style
+	mut idx := 0
+	for idx < param_count {
+		p0 := params[idx]
+		match p0 {
+			0 {
+				next_style = CellStyle{}
+				idx++
+			}
+			1 {
+				next_style.flags.set_bold(true)
+				idx++
+			}
+			2 {
+				next_style.flags.set_faint(true)
+				idx++
+			}
+			3 {
+				next_style.flags.set_italic(true)
+				idx++
+			}
+			4 {
+				next_style.flags.set_underline(.single)
+				idx++
+			}
+			5, 6 {
+				next_style.flags.set_blink(true)
+				idx++
+			}
+			7 {
+				next_style.flags.set_inverse(true)
+				idx++
+			}
+			8 {
+				next_style.flags.set_invisible(true)
+				idx++
+			}
+			9 {
+				next_style.flags.set_strikethrough(true)
+				idx++
+			}
+			21 {
+				next_style.flags.set_underline(.double)
+				idx++
+			}
+			22 {
+				next_style.flags.set_bold(false)
+				next_style.flags.set_faint(false)
+				idx++
+			}
+			23 {
+				next_style.flags.set_italic(false)
+				idx++
+			}
+			24 {
+				next_style.flags.set_underline(.none)
+				idx++
+			}
+			25 {
+				next_style.flags.set_blink(false)
+				idx++
+			}
+			27 {
+				next_style.flags.set_inverse(false)
+				idx++
+			}
+			28 {
+				next_style.flags.set_invisible(false)
+				idx++
+			}
+			29 {
+				next_style.flags.set_strikethrough(false)
+				idx++
+			}
+			30...37 {
+				next_style.fg_color = StyleColorPalette{
+					index: u8(p0 - 30)
+				}
+				idx++
+			}
+			38 {
+				if idx + 1 >= param_count {
+					return false
+				}
+				sub := params[idx + 1]
+				if sub == 5 && idx + 2 < param_count {
+					next_style.fg_color = StyleColorPalette{
+						index: u8(params[idx + 2])
+					}
+					idx += 3
+				} else if sub == 2 && idx + 4 < param_count {
+					next_style.fg_color = StyleColorRgb{
+						rgb: RGB{
+							r: u8(params[idx + 2])
+							g: u8(params[idx + 3])
+							b: u8(params[idx + 4])
+						}
+					}
+					idx += 5
+				} else {
+					return false
+				}
+			}
+			39 {
+				next_style.fg_color = StyleColorNone{}
+				idx++
+			}
+			40...47 {
+				next_style.bg_color = StyleColorPalette{
+					index: u8(p0 - 40)
+				}
+				idx++
+			}
+			48 {
+				if idx + 1 >= param_count {
+					return false
+				}
+				sub := params[idx + 1]
+				if sub == 5 && idx + 2 < param_count {
+					next_style.bg_color = StyleColorPalette{
+						index: u8(params[idx + 2])
+					}
+					idx += 3
+				} else if sub == 2 && idx + 4 < param_count {
+					next_style.bg_color = StyleColorRgb{
+						rgb: RGB{
+							r: u8(params[idx + 2])
+							g: u8(params[idx + 3])
+							b: u8(params[idx + 4])
+						}
+					}
+					idx += 5
+				} else {
+					return false
+				}
+			}
+			49 {
+				next_style.bg_color = StyleColorNone{}
+				idx++
+			}
+			53 {
+				next_style.flags.set_overline(true)
+				idx++
+			}
+			55 {
+				next_style.flags.set_overline(false)
+				idx++
+			}
+			58 {
+				if idx + 1 >= param_count {
+					return false
+				}
+				sub := params[idx + 1]
+				if sub == 5 && idx + 2 < param_count {
+					next_style.underline_color = StyleColorPalette{
+						index: u8(params[idx + 2])
+					}
+					idx += 3
+				} else if sub == 2 && idx + 4 < param_count {
+					next_style.underline_color = StyleColorRgb{
+						rgb: RGB{
+							r: u8(params[idx + 2])
+							g: u8(params[idx + 3])
+							b: u8(params[idx + 4])
+						}
+					}
+					idx += 5
+				} else {
+					return false
+				}
+			}
+			59 {
+				next_style.underline_color = StyleColorNone{}
+				idx++
+			}
+			90...97 {
+				next_style.fg_color = StyleColorPalette{
+					index: u8(p0 - 82)
+				}
+				idx++
+			}
+			100...107 {
+				next_style.bg_color = StyleColorPalette{
+					index: u8(p0 - 92)
+				}
+				idx++
+			}
+			else {
+				return false
+			}
+		}
+	}
+
+	if next_style.eql(&old_style) {
+		return true
+	}
+	self.cursor.style = next_style
+	self.manual_style_update() or {
+		self.cursor.style = old_style
+		self.manual_style_update() or {
+			self.cursor.style = CellStyle{}
+			self.manual_style_update() or { panic('the default style cannot fail') }
+		}
+		return err
+	}
+	return true
 }
 
 // Set a style attribute for the current cursor.
