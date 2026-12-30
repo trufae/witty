@@ -2392,6 +2392,19 @@ fn (mut self Terminal) print_ascii_run_slow(run []u32) ! {
 	}
 }
 
+// A styled row can still have a long untouched suffix. Check the whole
+// destination first so the subsequent write loop can be vectorized.
+@[inline]
+fn plain_ascii_destination(cells &CellData, count int) bool {
+	mut flags := u32(0)
+	for i in 0 .. count {
+		unsafe {
+			flags |= cells[i].style_id | u32(cells[i].wide)
+		}
+	}
+	return flags == 0
+}
+
 // Print a contiguous run of printable ASCII bytes (0x20..0x7E) directly into
 // grid cells without expanding u8 slices into temporary u32 codepoints.
 @[direct_array_access]
@@ -2450,7 +2463,25 @@ pub fn (mut self Terminal) print_ascii_bytes(run []u8) ! {
 		mut cptr := self.screens.active.cursor.page_cell
 		mut written := 0
 
-		if cur_style_id == default_style_id && !row.header.styled {
+		if chunk >= 16 && plain_ascii_destination(cptr, chunk) {
+			for i in 0 .. chunk {
+				unsafe {
+					cptr[i] = CellData{
+						content_tag:      .codepoint
+						codepoint:        u32(run[pos + i])
+						style_id:         cur_style_id
+						wide:             .narrow
+						is_protected:     is_prot
+						semantic_content: sem
+					}
+				}
+			}
+			if cur_style_id != default_style_id {
+				self.screens.active.cursor.page_pin.node.data.styles.use_multiple(cur_style_id, u16(chunk))
+				row.header.styled = true
+			}
+			written = chunk
+		} else if cur_style_id == default_style_id && !row.header.styled {
 			for written < chunk {
 				if cptr.wide != .narrow {
 					break
