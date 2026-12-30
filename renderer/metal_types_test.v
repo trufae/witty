@@ -777,4 +777,48 @@ $if renderer_metal ?|| ( ( macos || ios ) && !renderer_opengl ?) {
 		assert shaders.cell_text.handle != unsafe { nil }
 		assert shaders.bg_image.handle != unsafe { nil }
 	}
+
+	fn test_shared_metal_device_reuses_device_library_and_pipelines() ! {
+		warmup_metal_device()
+		warmup_metal_device()
+		before := shared_metal_device_stats()
+		assert before.has_device
+		assert before.has_queue
+
+		mut api1 := MetalAPI.init()!
+		mut api2 := MetalAPI.init() or {
+			api1.deinit()
+			return err
+		}
+		assert api1.device == api2.device
+		assert api1.queue == api2.queue
+		assert !api1.owns_handles
+		assert !api2.owns_handles
+
+		$if compiled_metallib ? {
+			mut s1 := api1.init_shaders([])!
+			mut s2 := api2.init_shaders([]) or {
+				s1.deinit()
+				api2.deinit()
+				api1.deinit()
+				return err
+			}
+			after := shared_metal_device_stats()
+			assert s1.library == s2.library
+			assert s1.bg_color.handle == s2.bg_color.handle
+			assert s1.cell_text.handle == s2.cell_text.handle
+			assert s1.shared_library
+			assert s2.shared_library
+			assert s1.bg_color.shared_handle
+			assert s2.bg_color.shared_handle
+			assert after.library_loads == 1
+			assert after.pipeline_builds == before.pipeline_builds
+			s2.deinit()
+			s1.deinit()
+		}
+
+		api2.deinit()
+		api1.deinit()
+		assert shared_metal_device_stats().surface_count == before.surface_count
+	}
 }

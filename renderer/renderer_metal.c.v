@@ -195,12 +195,17 @@ $if renderer_metal ?|| ( ( macos || ios ) && !renderer_opengl ?) {
 			|| self.has_animations() || sync_
 
 		if !needs_redraw {
+			// Park CVDisplayLink after consecutive clean frames so idle windows
+			// do not wake at 60 to 120 Hz.
+			is_idle := self.kitty_animation_deadline == none && !self.search_matches_dirty
+			self.update_display_link_idle(!is_idle)
 			// We still need to present the last target again, because the apprt
 			// may be swapping buffers and display an outdated frame if we don't
 			// draw something new.
 			self.api.present_last_target()!
 			return
 		}
+		self.update_display_link_idle(true)
 		self.cells_rebuilt = false
 		if self.frames.len == 0 {
 			return error('Metal swap chain is unavailable')

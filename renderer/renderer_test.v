@@ -1826,3 +1826,47 @@ fn test_software_framebuffer_state_resets_has_frame_on_resize_and_clears_without
 		assert !has_after_reserve && rw == w + 4 && rh == h + 4
 	}
 }
+
+fn test_display_link_idle_parking_state_machine() {
+	mut render := Renderer{
+		focused:         true
+		surface_visible: true
+	}
+	assert !render.is_display_link_parked()
+
+	// A single clean frame does not park yet.
+	render.update_display_link_idle(false)
+	assert !render.is_display_link_parked()
+
+	// Threshold consecutive clean frames park the display link.
+	render.update_display_link_idle(false)
+	assert render.is_display_link_parked()
+
+	// Any dirty frame or mark_dirty wakes immediately and resets the counter.
+	render.update_display_link_idle(true)
+	assert !render.is_display_link_parked()
+	render.update_display_link_idle(false)
+	assert !render.is_display_link_parked()
+	render.update_display_link_idle(false)
+	assert render.is_display_link_parked()
+
+	render.mark_dirty()
+	assert !render.is_display_link_parked()
+
+	// Unfocused or hidden surfaces do not enter idle-parked state.
+	render.focused = false
+	render.update_display_link_idle(false)
+	render.update_display_link_idle(false)
+	assert !render.is_display_link_parked()
+	render.focused = true
+	render.surface_visible = false
+	render.update_display_link_idle(false)
+	render.update_display_link_idle(false)
+	assert !render.is_display_link_parked()
+	render.surface_visible = true
+	render.update_display_link_idle(false)
+	render.update_display_link_idle(false)
+	assert render.is_display_link_parked()
+	render.set_visible(false)
+	assert !render.is_display_link_parked()
+}

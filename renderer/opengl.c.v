@@ -50,8 +50,7 @@ $if !vinix ? && !renderer_software ? && (renderer_opengl ? || (!renderer_metal ?
 	// context belongs to the application runtime and may not be current when the
 	// renderer itself is allocated.
 	pub fn OpenGLAPI.init(options RendererOptions) !OpenGLAPI {
-		caps := opengl.capabilities()
-		detected := opengl.select_shader_tier(caps)
+		caps, detected := shared_opengl_device_acquire()
 		return OpenGLAPI{
 			blending: options.config.blending
 			caps:     caps
@@ -64,6 +63,7 @@ $if !vinix ? && !renderer_software ? && (renderer_opengl ? || (!renderer_metal ?
 		self.caps = caps
 		detected := opengl.select_shader_tier(caps)
 		self.tier = detected
+		shared_opengl_device_update_caps(caps, detected)
 		return detected
 	}
 
@@ -149,6 +149,7 @@ $if !vinix ? && !renderer_software ? && (renderer_opengl ? || (!renderer_metal ?
 	pub fn (mut self OpenGLAPI) deinit() {
 		self.release_gg()
 		self.release_output_target()
+		shared_opengl_device_release()
 	}
 
 	// release_output_target frees the offscreen UI presentation target while

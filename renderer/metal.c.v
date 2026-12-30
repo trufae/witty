@@ -114,18 +114,9 @@ $if renderer_metal ?|| ( ( macos || ios ) && !renderer_opengl ?) {
 		if view == unsafe { nil } {
 			return error('Metal view is unavailable')
 		}
-		device := macos.metal_system_default_device()
-		if device == unsafe { nil } {
-			return error('Metal not available')
-		}
-		queue := macos.metal_new_command_queue(device)
-		if queue == unsafe { nil } {
-			macos.metal_release(device)
-			return error('Metal command queue unavailable')
-		}
+		device, queue := shared_metal_device_acquire(true)!
 		layer := MetalIOSurfaceLayer.init() or {
-			macos.metal_release(queue)
-			macos.metal_release(device)
+			shared_metal_device_release()
 			return err
 		}
 		macos.metal_install_iosurface_layer(view, layer.layer, content_scale)
@@ -140,7 +131,7 @@ $if renderer_metal ?|| ( ( macos || ios ) && !renderer_opengl ?) {
 			blending:             .native
 			default_storage_mode: storage
 			max_texture_size:     max_tex
-			owns_handles:         true
+			owns_handles:         false
 			gg_owned:             $if macos && !renderer_opengl ? { gg_metal_acquire(device, false) } $else { false }
 		}
 	}
@@ -152,19 +143,11 @@ $if renderer_metal ?|| ( ( macos || ios ) && !renderer_opengl ?) {
 	}
 
 	fn MetalAPI.init_offscreen(share_gg bool) !MetalAPI {
-		device := macos.metal_system_default_device()
-		if device == unsafe { nil } {
-			return error('Metal not available')
-		}
 		// Shared panes encode through the window's GG command queue.
-		queue := if share_gg { voidptr(unsafe { nil }) } else { macos.metal_new_command_queue(device) }
-		if !share_gg && queue == unsafe { nil } {
-			macos.metal_release(device)
-			return error('Metal command queue unavailable')
-		}
+		device, queue := shared_metal_device_acquire(!share_gg)!
 		gg_owned := $if macos && !renderer_opengl ? { gg_metal_acquire(device, share_gg) } $else { false }
 		if share_gg && !gg_owned {
-			macos.metal_release(device)
+			shared_metal_device_release()
 			return error('Metal terminal could not share the window GG context')
 		}
 		return MetalAPI{
@@ -173,7 +156,7 @@ $if renderer_metal ?|| ( ( macos || ios ) && !renderer_opengl ?) {
 			blending:             .native
 			default_storage_mode: metal_default_storage_mode(device)
 			max_texture_size:     macos.metal_max_texture_size(device)
-			owns_handles:         true
+			owns_handles:         false
 			gg_owned:             gg_owned
 		}
 	}
@@ -189,6 +172,8 @@ $if renderer_metal ?|| ( ( macos || ios ) && !renderer_opengl ?) {
 		if self.owns_handles {
 			macos.metal_release(self.queue)
 			macos.metal_release(self.device)
+		} else if self.device != unsafe { nil } {
+			shared_metal_device_release()
 		}
 		if layer := self.layer {
 			layer.release()

@@ -846,7 +846,9 @@ pub mut:
 
 	// CVDisplayLink drives draw-only frames at the active display refresh rate
 	// when window-vsync is enabled.
-	display_link &DisplayLink = unsafe { nil }
+	display_link             &DisplayLink = unsafe { nil }
+	display_link_parked      bool
+	display_link_idle_frames u8
 
 	// Flag to indicate that our focus state changed for custom
 	// shaders to update their state.
@@ -1026,6 +1028,8 @@ pub fn (mut self Renderer) deinit() {
 			self.display_link = unsafe { nil }
 		}
 	}
+	self.display_link_parked = false
+	self.display_link_idle_frames = 0
 	$if renderer_metal ?|| ( ( macos || ios ) && !renderer_opengl ?) {
 		self.deinit_metal_swap_chain()
 	} $else {
@@ -1071,6 +1075,57 @@ pub fn (mut self Renderer) mark_dirty() {
 	self.terminal_state.dirty = .full
 	self.has_rendered_frame = false
 	self.software_full_dirty = true
+	self.wake_display_link()
+}
+
+const display_link_idle_frame_threshold = u8(2)
+
+pub fn (self &Renderer) is_display_link_parked() bool {
+	return self.display_link_parked
+}
+
+fn (mut self Renderer) park_display_link() {
+	if self.display_link_parked {
+		return
+	}
+	self.display_link_parked = true
+	$if macos {
+		if self.display_link != unsafe { nil } {
+			self.display_link.stop() or {}
+		}
+	}
+}
+
+fn (mut self Renderer) wake_display_link() {
+	self.display_link_idle_frames = 0
+	if !self.focused || !self.surface_visible {
+		return
+	}
+	if !self.display_link_parked {
+		return
+	}
+	self.display_link_parked = false
+	$if macos {
+		if self.display_link != unsafe { nil } {
+			self.display_link.start() or {}
+		}
+	}
+}
+
+fn (mut self Renderer) update_display_link_idle(dirty bool) {
+	if dirty {
+		self.wake_display_link()
+		return
+	}
+	if !self.focused || !self.surface_visible || self.display_link_parked {
+		return
+	}
+	if self.display_link_idle_frames < display_link_idle_frame_threshold {
+		self.display_link_idle_frames++
+	}
+	if self.display_link_idle_frames >= display_link_idle_frame_threshold {
+		self.park_display_link()
+	}
 }
 
 // True if our renderer has animations so that a higher frequency
@@ -1143,6 +1198,8 @@ pub fn (mut self Renderer) set_focus(focus bool) ! {
 		self.draw_mutex.unlock()
 	}
 
+	self.display_link_parked = false
+	self.display_link_idle_frames = 0
 	$if macos {
 		if self.display_link != unsafe { nil } {
 			if focus {
@@ -1158,6 +1215,8 @@ pub fn (mut self Renderer) set_focus(focus bool) ! {
 //
 // Must be called on the render thread.
 pub fn (mut self Renderer) set_visible(visible bool) {
+	self.display_link_parked = false
+	self.display_link_idle_frames = 0
 	$if macos {
 		if self.display_link != unsafe { nil } {
 			if visible && self.focused {
@@ -1458,6 +1517,10 @@ fn (mut self Renderer) end_update(mut critical UpdateFrameCritical, cursor_blink
 	if !self.scrollbar.eql(critical.scrollbar) {
 		self.scrollbar = critical.scrollbar
 		self.scrollbar_dirty = true
+	}
+
+	if !can_skip_rebuild || self.kitty_animation_deadline != none {
+		self.update_display_link_idle(true)
 	}
 
 	// Update our background color.
@@ -3172,6 +3235,8 @@ pub fn (mut r Renderer) loop_enter(render_thread &RendererThread) ! {
 		r.api.loop_enter(&r)
 	}
 	$if macos {
+		r.display_link_parked = false
+		r.display_link_idle_frames = 0
 		if r.display_link == unsafe { nil } {
 			return
 		}
@@ -3185,6 +3250,8 @@ pub fn (mut r Renderer) loop_enter(render_thread &RendererThread) ! {
 
 // Called by renderer.Thread when it exits the main loop.
 pub fn (mut r Renderer) loop_exit() {
+	r.display_link_parked = false
+	r.display_link_idle_frames = 0
 	$if macos {
 		if r.display_link != unsafe { nil } {
 			r.display_link.stop() or {}

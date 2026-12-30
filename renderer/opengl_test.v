@@ -660,4 +660,16 @@ $if !vinix ? && !renderer_software ? && (renderer_opengl ?|| ( !renderer_metal ?
 			opengl.get_error()!
 		}
 	}
+
+	fn test_shared_opengl_device_refcounts_across_surfaces() ! {
+		before := shared_opengl_device_stats()
+		mut api1 := OpenGLAPI.init(RendererOptions{})!
+		mut api2 := OpenGLAPI.init(RendererOptions{})!
+		mid := shared_opengl_device_stats()
+		assert mid.surface_count == before.surface_count + 2
+		api1.deinit()
+		assert shared_opengl_device_stats().surface_count == before.surface_count + 1
+		api2.deinit()
+		assert shared_opengl_device_stats().surface_count == before.surface_count
+	}
 }

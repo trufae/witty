@@ -16,6 +16,13 @@ $if (linux || macos || windows) && app_runtime_ui ?&& !app_runtime_none ? {
 	import internal_os
 	import os
 	import source_startup
+}
+
+$if (linux || macos || windows) && app_runtime_ui ?&& !app_runtime_none ?&& macos && !renderer_opengl ? {
+	import renderer
+}
+
+$if (linux || macos || windows) && app_runtime_ui ?&& !app_runtime_none ? {
 
 	@[noreturn]
 	fn desktop_startup_error(message string) {
@@ -90,6 +97,10 @@ $if (linux || macos || windows) && app_runtime_ui ?&& !app_runtime_none ? {
 		}
 		defer { state.deinit() }
 		ghostty_cli_try_action()
+
+		$if macos && !renderer_opengl ? {
+			renderer.warmup_metal_device_async()
+		}
 
 		// Create our app state.
 		mut app := core.App.create() or {

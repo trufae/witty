@@ -415,6 +415,8 @@ $if renderer_metal ?|| ( ( macos || ios ) && !renderer_opengl ?) {
 		handle voidptr = unsafe { nil }
 	mut:
 		gg GGMetalPipeline
+		// True when handle is borrowed from the shared Metal device cache.
+		shared_handle bool
 	}
 
 	pub struct MetalVertexAttribute {
@@ -479,8 +481,11 @@ $if renderer_metal ?|| ( ( macos || ios ) && !renderer_opengl ?) {
 			self.gg.deinit()
 			self.gg = GGMetalPipeline{}
 		}
-		macos.metal_release(self.handle)
+		if !self.shared_handle {
+			macos.metal_release(self.handle)
+		}
 		self.handle = unsafe { nil }
+		self.shared_handle = false
 	}
 
 	// ============================================================
@@ -1021,15 +1026,12 @@ $if renderer_metal ?|| ( ( macos || ios ) && !renderer_opengl ?) {
 		post_pipelines []MetalPipeline
 		// Protect against duplicate lifecycle teardown.
 		defunct bool
+		// True when library is borrowed from the shared Metal device cache.
+		shared_library bool
 	}
 
-	pub fn MetalShaders.init(device voidptr, post_shaders []string, pixel_format MetalPixelFormat) !MetalShaders {
-		library := load_builtin_metal_library(device)!
-		mut self := MetalShaders{
-			library: library
-		}
-
-		self.bg_color = MetalPipeline.init(MetalPipelineOptions{
+	fn compile_builtin_metal_pipelines(device voidptr, library voidptr, pixel_format MetalPixelFormat) !MetalBuiltinPipelines {
+		bg_color := MetalPipeline.init(MetalPipelineOptions{
 			device:           device
 			vertex_fn:        'full_screen_vertex'
 			fragment_fn:      'bg_color_fragment'
@@ -1039,11 +1041,8 @@ $if renderer_metal ?|| ( ( macos || ios ) && !renderer_opengl ?) {
 				pixel_format:     pixel_format
 				blending_enabled: false
 			}]
-		}) or {
-			self.deinit()
-			return err
-		}
-		self.cell_bg = MetalPipeline.init(MetalPipelineOptions{
+		})!
+		cell_bg := MetalPipeline.init(MetalPipelineOptions{
 			device:           device
 			vertex_fn:        'full_screen_vertex'
 			fragment_fn:      'cell_bg_fragment'
@@ -1053,10 +1052,11 @@ $if renderer_metal ?|| ( ( macos || ios ) && !renderer_opengl ?) {
 				pixel_format: pixel_format
 			}]
 		}) or {
-			self.deinit()
+			mut p := bg_color
+			p.deinit()
 			return err
 		}
-		self.cell_text = MetalPipeline.init(MetalPipelineOptions{
+		cell_text := MetalPipeline.init(MetalPipelineOptions{
 			device:           device
 			vertex_fn:        'cell_text_vertex'
 			fragment_fn:      'cell_text_fragment'
@@ -1069,10 +1069,13 @@ $if renderer_metal ?|| ( ( macos || ios ) && !renderer_opengl ?) {
 				pixel_format: pixel_format
 			}]
 		}) or {
-			self.deinit()
+			mut p0 := bg_color
+			p0.deinit()
+			mut p1 := cell_bg
+			p1.deinit()
 			return err
 		}
-		self.image = MetalPipeline.init(MetalPipelineOptions{
+		image := MetalPipeline.init(MetalPipelineOptions{
 			device:           device
 			vertex_fn:        'image_vertex'
 			fragment_fn:      'image_fragment'
@@ -1085,10 +1088,15 @@ $if renderer_metal ?|| ( ( macos || ios ) && !renderer_opengl ?) {
 				pixel_format: pixel_format
 			}]
 		}) or {
-			self.deinit()
+			mut p0 := bg_color
+			p0.deinit()
+			mut p1 := cell_bg
+			p1.deinit()
+			mut p2 := cell_text
+			p2.deinit()
 			return err
 		}
-		self.bg_image = MetalPipeline.init(MetalPipelineOptions{
+		bg_image := MetalPipeline.init(MetalPipelineOptions{
 			device:           device
 			vertex_fn:        'bg_image_vertex'
 			fragment_fn:      'bg_image_fragment'
@@ -1101,8 +1109,54 @@ $if renderer_metal ?|| ( ( macos || ios ) && !renderer_opengl ?) {
 				pixel_format: pixel_format
 			}]
 		}) or {
-			self.deinit()
+			mut p0 := bg_color
+			p0.deinit()
+			mut p1 := cell_bg
+			p1.deinit()
+			mut p2 := cell_text
+			p2.deinit()
+			mut p3 := image
+			p3.deinit()
 			return err
+		}
+		return MetalBuiltinPipelines{
+			bg_color:  bg_color
+			cell_bg:   cell_bg
+			cell_text: cell_text
+			image:     image
+			bg_image:  bg_image
+		}
+	}
+
+	pub fn MetalShaders.init(device voidptr, post_shaders []string, pixel_format MetalPixelFormat) !MetalShaders {
+		mut self := MetalShaders{}
+		use_shared := device != unsafe { nil } && device == shared_metal_device_ptr()
+			&& (pixel_format == .bgra8unorm || pixel_format == .bgra8unorm_srgb)
+		if use_shared {
+			library, builtins := shared_metal_builtin_pipelines(pixel_format)!
+			self = MetalShaders{
+				library:        library
+				bg_color:       builtins.bg_color
+				cell_bg:        builtins.cell_bg
+				cell_text:      builtins.cell_text
+				image:          builtins.image
+				bg_image:       builtins.bg_image
+				shared_library: true
+			}
+		} else {
+			library := load_builtin_metal_library(device)!
+			builtins := compile_builtin_metal_pipelines(device, library, pixel_format) or {
+				macos.metal_release(library)
+				return err
+			}
+			self = MetalShaders{
+				library:   library
+				bg_color:  builtins.bg_color
+				cell_bg:   builtins.cell_bg
+				cell_text: builtins.cell_text
+				image:     builtins.image
+				bg_image:  builtins.bg_image
+			}
 		}
 
 		mut post_failed := false
@@ -1158,8 +1212,11 @@ $if renderer_metal ?|| ( ( macos || ios ) && !renderer_opengl ?) {
 			p.deinit()
 		}
 		self.post_pipelines = []MetalPipeline{}
-		macos.metal_release(self.library)
+		if !self.shared_library {
+			macos.metal_release(self.library)
+		}
 		self.library = unsafe { nil }
+		self.shared_library = false
 	}
 
 	fn metal_text_cell_attributes() []MetalVertexAttribute {

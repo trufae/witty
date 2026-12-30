@@ -959,6 +959,7 @@ fn renderer_thread_render_callback(self_ voidptr, _ &xev.Loop, _ &xev.Completion
 	}
 
 	// Update our frame data
+	was_parked := t.renderer.is_display_link_parked()
 	t.renderer.update_frame(t.state, t.flags.cursor_blink_visible()) or {
 		log.warn('error rendering err=${err}')
 	}
@@ -968,8 +969,9 @@ fn renderer_thread_render_callback(self_ voidptr, _ &xev.Loop, _ &xev.Completion
 	t.sync_cursor_timer()
 	t.schedule_kitty_animation()
 
-	// Draw
-	t.draw_frame(false)
+	// Draw immediately when waking from an idle-parked display link so the
+	// first frame after PTY output or input incurs zero added latency.
+	t.draw_frame(was_parked && t.renderer.cells_rebuilt)
 
 	// Record completion timestamp after update_frame and draw_frame so expensive
 	// software/shaped frames still enter the coalescing window afterward.

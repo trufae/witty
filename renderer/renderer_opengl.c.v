@@ -226,9 +226,12 @@ $if !vinix ? && !renderer_software ? && (renderer_opengl ? || (!renderer_metal ?
 		needs_redraw := size_changed || self.cells_rebuilt || self.reinitialize_shaders
 			|| self.has_animations() || self.api.last_target == none || sync_
 		if !needs_redraw {
+			is_idle := self.kitty_animation_deadline == none && !self.search_matches_dirty
+			self.update_display_link_idle(!is_idle)
 			self.api.present_last_target()!
 			return
 		}
+		self.update_display_link_idle(true)
 		self.cells_rebuilt = false
 		if self.frames.len == 0 {
 			return error('OpenGL swap chain is unavailable')
