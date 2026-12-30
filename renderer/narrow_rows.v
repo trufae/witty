@@ -32,7 +32,7 @@ fn rgb_key(color terminal.RGB) u64 {
 // Include both the original color identity (run boundaries) and the resolved
 // palette value. A hash selects a slot, but only an exact match can reuse it.
 @[direct_array_access]
-fn (mut cache NarrowRows) lookup(cells []terminal.RenderCell, colors &terminal.RenderColors, bold_is_bright bool) int {
+fn (mut cache NarrowRows) lookup(cells []terminal.RenderCell, colors &terminal.RenderColors, bold_is_bright bool, cursor_x ?u16) int {
 	if cells.len < 32 || cells.len > 512 {
 		return -1
 	}
@@ -40,6 +40,14 @@ fn (mut cache NarrowRows) lookup(cells []terminal.RenderCell, colors &terminal.R
 		cache.key = []u64{len: cells.len + 1}
 	}
 	cache.key[0] = rgb_key(colors.foreground) | (rgb_key(colors.background) << 24)
+	// The cursor can split a ligature. Reserve zero for rows with no
+	// shaping break and encode the column above the two 24-bit colors.
+	if x := cursor_x {
+		if int(x) >= cells.len {
+			return -1
+		}
+		cache.key[0] |= (u64(x) + 1) << 48
+	}
 	// Mix each packed cell as we build the key to avoid rereading the row.
 	mut fingerprint := cache.key[0]
 	for x in 0 .. cells.len {
