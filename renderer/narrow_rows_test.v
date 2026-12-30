@@ -76,3 +76,27 @@ fn test_row_cache_keeps_colliding_unicode_and_bold_rows_separate() ! {
 	row[1].raw.wide = .wide
 	assert cache.lookup(row, &colors, true) == -1
 }
+
+fn test_narrow_cache_preserves_rows_in_a_crowded_bucket() ! {
+	mut cache := NarrowRows{}
+	colors := terminal.RenderColors{}
+	mut cells := CellContents{}
+	cells.resize(GridSize{ columns: 40, rows: 1 })!
+	mut row := []terminal.RenderCell{len: 40}
+	// Force all entries into one bucket, then wrap its eviction index.
+	for i in 0 .. rows_per_bucket + 1 {
+		row[0].raw = terminal.CellData.init(u32(`A` + i))
+		_ = cache.lookup(row, &colors, false)
+		cache.store(0, [CellText{ grid_pos: [u16(i), 0]! }])
+	}
+	assert cache.entries.len == 128
+	for i in 0 .. rows_per_bucket + 1 {
+		row[0].raw = terminal.CellData.init(u32(`A` + i))
+		_ = cache.lookup(row, &colors, false)
+		cells.reset()
+		assert cache.restore(0, mut cells, 0, colors.background) == (i != 0)
+		if i != 0 {
+			assert cells.fg_rows.lists[1][0].grid_pos[0] == u16(i)
+		}
+	}
+}
