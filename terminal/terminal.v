@@ -2392,17 +2392,18 @@ fn (mut self Terminal) print_ascii_run_slow(run []u32) ! {
 	}
 }
 
-// A styled row can still have a long untouched suffix. Check the whole
-// destination first so the subsequent write loop can be vectorized.
+// Stop at the first mismatch. The fallback can advance just one cell
+// before probing the remaining suffix again.
 @[inline]
 fn plain_ascii_destination(cells &CellData, count int) bool {
-	mut flags := u32(0)
 	for i in 0 .. count {
 		unsafe {
-			flags |= cells[i].style_id | u32(cells[i].wide)
+			if cells[i].wide != .narrow || cells[i].style_id != default_style_id {
+				return false
+			}
 		}
 	}
-	return flags == 0
+	return true
 }
 
 // Print a contiguous run of printable ASCII bytes (0x20..0x7E) directly into
